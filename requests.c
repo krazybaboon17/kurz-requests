@@ -18,7 +18,6 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
-#include <process.h>
 typedef SOCKET kr_sock_t;
 #define KR_INVALID_SOCK INVALID_SOCKET
 #define kr_close_sock(s) closesocket(s)
@@ -508,7 +507,11 @@ static kr_sock_t connect_with_timeout(const char *host, const char *port, int ti
 
     int gai = getaddrinfo(host, port, &hints, &res);
     if (gai != 0) {
+#ifdef _WIN32
+        snprintf(err, err_cap, "cannot resolve host '%s' (WSA error %d)", host, gai);
+#else
         snprintf(err, err_cap, "cannot resolve host '%s': %s", host, gai_strerror(gai));
+#endif
         return KR_INVALID_SOCK;
     }
 
@@ -1747,17 +1750,19 @@ static void srv_handle_client(kr_sock_t c) {
 }
 
 #ifdef _WIN32
-static unsigned __stdcall srv_loop(void *arg) {
+static DWORD WINAPI srv_loop(LPVOID arg) {
     (void)arg;
 #else
 static void *srv_loop(void *arg) {
     (void)arg;
 #endif
     while (g_srv_running) {
+        kr_sock_t srv = g_srv_sock;
+        if (srv == KR_INVALID_SOCK) break;
 #ifdef _WIN32
         fd_set rset;
         FD_ZERO(&rset);
-        FD_SET(g_srv_sock, &rset);
+        FD_SET(srv, &rset);
         struct timeval tv;
         tv.tv_sec = 0;
         tv.tv_usec = 50000;
@@ -1765,7 +1770,7 @@ static void *srv_loop(void *arg) {
         if (ready <= 0) continue;
 #else
         struct pollfd pfd;
-        pfd.fd = g_srv_sock;
+        pfd.fd = srv;
         pfd.events = POLLIN;
         pfd.revents = 0;
         int ready = poll(&pfd, 1, 50);
@@ -1773,7 +1778,7 @@ static void *srv_loop(void *arg) {
 #endif
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
-        kr_sock_t c = accept(g_srv_sock, (struct sockaddr *)&cli, &clen);
+        kr_sock_t c = accept(srv, (struct sockaddr *)&cli, &clen);
         if (c == KR_INVALID_SOCK) {
             if (!g_srv_running) break;
             continue;
@@ -1813,7 +1818,13 @@ int64_t kurz_req_test_start(void) {
     g_srv_running = true;
 
 #ifdef _WIN32
-    g_srv_thread = (HANDLE)_beginthreadex(NULL, 0, srv_loop, NULL, 0, NULL);
+    g_srv_thread = CreateThread(NULL, 0, srv_loop, NULL, 0, NULL);
+    if (!g_srv_thread) {
+        g_srv_running = false;
+        kr_close_sock(g_srv_sock);
+        g_srv_sock = KR_INVALID_SOCK;
+        return -1;
+    }
 #else
     pthread_create(&g_srv_thread, NULL, srv_loop, NULL);
 #endif
@@ -1823,9 +1834,10 @@ int64_t kurz_req_test_start(void) {
 void kurz_req_test_stop(void) {
     if (!g_srv_running) return;
     g_srv_running = false;
-    if (g_srv_sock != KR_INVALID_SOCK) {
-        kr_close_sock(g_srv_sock);
-        g_srv_sock = KR_INVALID_SOCK;
+    kr_sock_t s = g_srv_sock;
+    g_srv_sock = KR_INVALID_SOCK;
+    if (s != KR_INVALID_SOCK) {
+        kr_close_sock(s);
     }
 #ifdef _WIN32
     if (g_srv_thread) {
