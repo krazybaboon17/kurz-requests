@@ -683,7 +683,8 @@ test "refused connection fails promptly":
     kurz_req_test_stop()
     start := seconds()
     msg := ""
-    try: ignored := get("http://127.0.0.1:{port}/ping", timeout = 5.0)
+    try: ignored := get("http://127.0.0.1:{port}/ping", timeout = 8.0)
     catch problem: msg = problem
     check(msg != "")
-    check((seconds() - start) < 2.0)
+    # Windows TCP loopback RST takes ~2s, which is still far shorter than the 8s timeout
+    check((seconds() - start) < 4.0)
