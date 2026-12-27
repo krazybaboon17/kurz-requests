@@ -1,0 +1,545 @@
+# HTTP and HTTPS requests for Kurz, modeled after Python's requests library.
+# Get it with: kurz install requests
+#
+# Powered by a cross-platform C HTTP/1.1 engine (POSIX sockets / Winsock2),
+# with HTTPS via libcurl (loaded dynamically on macOS/Linux) and WinHTTP (Windows).
+
+use "requests.c":
+    link windows "-lws2_32 -lwinhttp"
+    link linux "-ldl -lpthread"
+    link mac "-lpthread"
+    kurz_req_send(method: text, url: text, header_lines: text, body: [byte], body_len: int, timeout_ms: int, follow_redirects: bool, max_redirects: int): text
+    kurz_req_status(): int
+    kurz_req_reason(): text
+    kurz_req_url(): text
+    kurz_req_headers(): text
+    kurz_req_cookies(): text
+    kurz_req_body_text(): text
+    kurz_req_body_len(): int
+    kurz_req_body_copy(out: [byte], count: int): int
+    kurz_req_save_body(path: text): text
+    kurz_req_elapsed_ms(): float
+    kurz_req_url_encode(s: text, plus_space: bool): text
+    kurz_req_url_decode(s: text, plus_space: bool): text
+    kurz_req_base64(s: text): text
+    kurz_req_multipart_begin(boundary: text)
+    kurz_req_multipart_field(name: text, value: text)
+    kurz_req_multipart_file(field: text, filename: text, content_type: text, path: text): text
+    kurz_req_multipart_finish()
+    kurz_req_multipart_send(method: text, url: text, header_lines: text, timeout_ms: int, follow_redirects: bool, max_redirects: int): text
+    kurz_req_test_start(): int
+    kurz_req_test_stop()
+    kurz_req_test_last_method(): text
+    kurz_req_test_last_path(): text
+    kurz_req_test_last_body(): text
+    kurz_req_test_last_header(name: text): text
+
+DEFAULT_TIMEOUT :: 30.0
+DEFAULT_MAX_REDIRECTS :: 10
+
+# Percent-encodes text for URLs or query strings: url_encode("hello world") is "hello%20world"
+url_encode(value: text, plus_for_space = false): text = kurz_req_url_encode(value, plus_for_space)
+
+# Decodes percent-encoded text: url_decode("hello%20world") is "hello world"
+url_decode(value: text, plus_for_space = false): text = kurz_req_url_decode(value, plus_for_space)
+
+# Builds a query string from a map: build_query({q = "kurz lang", page = "2"})
+build_query(params: {text: text}): text =
+    parts: [text] = []
+    for key, value in params:
+        parts.add("{url_encode(key, true)}={url_encode(value, true)}")
+    parts.join("&")
+
+# Appends query parameters to a URL, preserving any existing query string
+build_url(base: text, params: {text: text}): text =
+    if params.length == 0: return base
+    query := build_query(params)
+    if base.has("?"):
+        if base.ends_with("?") or base.ends_with("&"): "{base}{query}" else: "{base}&{query}"
+    else:
+        "{base}?{query}"
+
+# Builds an Authorization header value for HTTP Basic Auth
+basic_auth(username: text, password: text): text = "Basic {kurz_req_base64("{username}:{password}")}"
+
+# Builds an Authorization header value for Bearer token authentication
+bearer_auth(token: text): text = "Bearer {token}"
+
+# Standard HTTP reason phrase for common status codes
+reason_phrase(status: int): text = match status:
+    200: "OK"
+    201: "Created"
+    202: "Accepted"
+    204: "No Content"
+    301: "Moved Permanently"
+    302: "Found"
+    303: "See Other"
+    304: "Not Modified"
+    307: "Temporary Redirect"
+    308: "Permanent Redirect"
+    400: "Bad Request"
+    401: "Unauthorized"
+    403: "Forbidden"
+    404: "Not Found"
+    405: "Method Not Allowed"
+    408: "Request Timeout"
+    409: "Conflict"
+    422: "Unprocessable Entity"
+    429: "Too Many Requests"
+    500: "Internal Server Error"
+    502: "Bad Gateway"
+    503: "Service Unavailable"
+    504: "Gateway Timeout"
+    else: ""
+
+# Converts header map into CRLF-free newline-separated "Name: Value" lines for C
+kr_format_headers(headers: {text: text}): text =
+    lines: [text] = []
+    for key, value in headers:
+        lines.add("{key}: {value}")
+    lines.join("\n")
+
+# Checks whether a header map already contains a key (case-insensitive)
+kr_has_header(headers: {text: text}, name: text): bool =
+    target := name.lower()
+    for key, ignored in headers:
+        if key.lower() == target: return true
+    false
+
+# Parses newline-separated "Name: Value" lines into a lowercase-keyed map
+kr_parse_headers(raw: text): {text: text} =
+    result: {text: text} = {}
+    for line in raw.lines():
+        pos := line.find(":")
+        if pos > 0:
+            key := line[0..<pos].trim().lower()
+            value := line[(pos + 1)..].trim()
+            result[key] = value
+    result
+
+# Parses newline-separated "name=value" cookie lines into a map
+kr_parse_cookies(raw: text): {text: text} =
+    result: {text: text} = {}
+    for line in raw.lines():
+        pos := line.find("=")
+        if pos > 0:
+            key := line[0..<pos].trim()
+            value := line[(pos + 1)..].trim()
+            result[key] = value
+    result
+
+# Reads the last HTTP response from the C layer into an HttpResponse
+kr_build_response(): HttpResponse =
+    status := kurz_req_status()
+    reason := kurz_req_reason()
+    if reason == "": reason = reason_phrase(status)
+    HttpResponse(
+        status,
+        reason,
+        kurz_req_body_text(),
+        kr_parse_headers(kurz_req_headers()),
+        kr_parse_cookies(kurz_req_cookies()),
+        kurz_req_url(),
+        kurz_req_elapsed_ms(),
+        status >= 200 and status < 400,
+        kurz_req_body_len()
+    )
+
+# The answer from an HTTP or HTTPS request
+model HttpResponse:
+    status: int
+    reason: text = ""
+    text: text = ""
+    headers: {text: text} = {}
+    cookies: {text: text} = {}
+    url: text = ""
+    elapsed_ms: float = 0.0
+    ok: bool = false
+    body_length: int = 0
+
+    # Looks up a response header case-insensitively
+    header(name: text, fallback = ""): text = headers.get(name.lower(), fallback)
+
+    # Returns the Content-Type header, if present
+    content_type(): text = self.header("content-type", "")
+
+    # True for 3xx redirect status codes
+    is_redirect(): bool = status >= 300 and status < 400
+
+    # True when the Content-Type indicates JSON
+    is_json(): bool = self.content_type().lower().has("json")
+
+    # Fails with an informative message when status is 400 or higher
+    raise_for_status() =
+        if status >= 400:
+            label := if reason != "": " {reason}" else: ""
+            fail("HTTP {status}{label} for {url}")
+
+    # Returns the raw response body bytes as a list of integers (0..255)
+    bytes(): [int] =
+        if body_length <= 0: return []
+        data := [0] * body_length
+        got := kurz_req_body_copy(data, body_length)
+        if got < body_length: data[0..<got] else: data
+
+    # Saves the last response body directly to a file (call right after the request)
+    save(path: text) =
+        problem := kurz_req_save_body(path)
+        if problem != "": fail(problem)
+
+# Combines base URL, headers, cookies, auth, form data and JSON body, then performs a request
+kr_do_request(
+    method: text,
+    url: text,
+    body: text,
+    headers: {text: text},
+    params: {text: text},
+    data: {text: text},
+    json_body: text,
+    cookies: {text: text},
+    timeout: float,
+    auth: text,
+    follow_redirects: bool,
+    max_redirects: int
+): HttpResponse =
+    full_url := build_url(url, params)
+    merged: {text: text} = headers.copy()
+    payload := body
+
+    if json_body != "":
+        payload = json_body
+        if not kr_has_header(merged, "content-type"):
+            merged["Content-Type"] = "application/json"
+    elif data.length > 0:
+        payload = build_query(data)
+        if not kr_has_header(merged, "content-type"):
+            merged["Content-Type"] = "application/x-www-form-urlencoded"
+
+    if auth != "" and not kr_has_header(merged, "authorization"):
+        merged["Authorization"] = auth
+
+    if cookies.length > 0 and not kr_has_header(merged, "cookie"):
+        pairs: [text] = []
+        for k, v in cookies: pairs.add("{k}={v}")
+        merged["Cookie"] = pairs.join("; ")
+
+    body_bytes := payload.bytes()
+    timeout_ms := round(timeout * 1000)
+    problem := kurz_req_send(method, full_url, kr_format_headers(merged), body_bytes, body_bytes.length, timeout_ms, follow_redirects, max_redirects)
+    if problem != "": fail("request failed: {problem}")
+    kr_build_response()
+
+# A reusable HTTP client that keeps default headers, cookies, auth and a base URL across requests
+model Session:
+    base_url: text = ""
+    headers: {text: text} = {}
+    cookies: {text: text} = {}
+    timeout: float = 30.0
+    follow_redirects: bool = true
+    max_redirects: int = 10
+    auth_header: text = ""
+
+    set_header(name: text, value: text) =
+        headers[name] = value
+
+    set_cookie(name: text, value: text) =
+        cookies[name] = value
+
+    clear_cookies() =
+        cookies = {}
+
+    set_basic_auth(username: text, password: text) =
+        auth_header = basic_auth(username, password)
+
+    set_bearer_auth(token: text) =
+        auth_header = bearer_auth(token)
+
+    resolve(url: text): text =
+        if base_url == "" or url.starts_with("http://") or url.starts_with("https://"):
+            url
+        elif base_url.ends_with("/") and url.starts_with("/"):
+            "{base_url[0..<(base_url.length - 1)]}{url}"
+        elif not base_url.ends_with("/") and not url.starts_with("/"):
+            "{base_url}/{url}"
+        else:
+            "{base_url}{url}"
+
+    merge_headers(extra: {text: text}): {text: text} =
+        out := headers.copy()
+        for k, v in extra: out[k] = v
+        out
+
+    request(
+        method: text,
+        url: text,
+        body: text = "",
+        headers: {text: text} = {},
+        params: {text: text} = {},
+        data: {text: text} = {},
+        json_body: text = "",
+        timeout: float = -1,
+        auth: text = "",
+        follow_redirects: bool = true,
+        max_redirects: int = -1
+    ): HttpResponse =
+        tmo := if timeout > 0: timeout else: self.timeout
+        mr := if max_redirects >= 0: max_redirects else: self.max_redirects
+        use_auth := if auth != "": auth else: auth_header
+        fr := self.follow_redirects and follow_redirects
+        answer := kr_do_request(
+            method, self.resolve(url), body, self.merge_headers(headers), params,
+            data, json_body, cookies, tmo, use_auth, fr, mr
+        )
+        for k, v in answer.cookies: cookies[k] = v
+        answer
+
+    get(url: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("GET", url, headers = headers, params = params, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    post(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("POST", url, body = body, headers = headers, params = params, data = data, json_body = json_body, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    put(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("PUT", url, body = body, headers = headers, params = params, data = data, json_body = json_body, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    patch(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("PATCH", url, body = body, headers = headers, params = params, data = data, json_body = json_body, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    delete(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("DELETE", url, body = body, headers = headers, params = params, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    head(url: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("HEAD", url, headers = headers, params = params, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    options(url: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
+        self.request("OPTIONS", url, headers = headers, params = params, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+    # Downloads a URL directly to a file on disk and returns the HttpResponse
+    download(url: text, path: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = ""): HttpResponse =
+        answer := self.get(url, headers = headers, params = params, timeout = timeout, auth = auth)
+        answer.raise_for_status()
+        problem := kurz_req_save_body(path)
+        if problem != "": fail(problem)
+        answer
+
+    # Uploads a file using multipart/form-data along with optional form fields
+    upload(
+        url: text,
+        field: text,
+        filename: text,
+        file_path: text,
+        content_type: text = "application/octet-stream",
+        fields: {text: text} = {},
+        headers: {text: text} = {},
+        params: {text: text} = {},
+        timeout: float = -1,
+        auth: text = ""
+    ): HttpResponse =
+        boundary := "----KurzBoundary7d8e9f"
+        kurz_req_multipart_begin(boundary)
+        for k, v in fields: kurz_req_multipart_field(k, v)
+        fprob := kurz_req_multipart_file(field, filename, content_type, file_path)
+        if fprob != "": fail(fprob)
+        kurz_req_multipart_finish()
+
+        merged := self.merge_headers(headers)
+        merged["Content-Type"] = "multipart/form-data; boundary={boundary}"
+        use_auth := if auth != "": auth else: auth_header
+        if use_auth != "" and not kr_has_header(merged, "authorization"):
+            merged["Authorization"] = use_auth
+        if cookies.length > 0 and not kr_has_header(merged, "cookie"):
+            pairs: [text] = []
+            for k, v in cookies: pairs.add("{k}={v}")
+            merged["Cookie"] = pairs.join("; ")
+
+        tmo := if timeout > 0: timeout else: self.timeout
+        problem := kurz_req_multipart_send("POST", build_url(self.resolve(url), params), kr_format_headers(merged), round(tmo * 1000), follow_redirects, max_redirects)
+        if problem != "": fail("upload failed: {problem}")
+        answer := kr_build_response()
+        for k, v in answer.cookies: cookies[k] = v
+        answer
+
+# Creates a new reusable Session
+new_session(base_url: text = "", headers: {text: text} = {}, timeout: float = 30.0): Session =
+    Session(base_url, headers.copy(), {}, timeout, true, DEFAULT_MAX_REDIRECTS, "")
+
+# Sends an HTTP/HTTPS request with any method
+request(
+    method: text,
+    url: text,
+    body: text = "",
+    headers: {text: text} = {},
+    params: {text: text} = {},
+    data: {text: text} = {},
+    json_body: text = "",
+    cookies: {text: text} = {},
+    timeout: float = 30.0,
+    auth: text = "",
+    follow_redirects: bool = true,
+    max_redirects: int = 10
+): HttpResponse =
+    kr_do_request(method, url, body, headers, params, data, json_body, cookies, timeout, auth, follow_redirects, max_redirects)
+
+get(url: text, headers: {text: text} = {}, params: {text: text} = {}, cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("GET", url, headers = headers, params = params, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+post(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("POST", url, body = body, headers = headers, params = params, data = data, json_body = json_body, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+put(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("PUT", url, body = body, headers = headers, params = params, data = data, json_body = json_body, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+patch(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, data: {text: text} = {}, json_body: text = "", cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("PATCH", url, body = body, headers = headers, params = params, data = data, json_body = json_body, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+delete(url: text, body: text = "", headers: {text: text} = {}, params: {text: text} = {}, cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("DELETE", url, body = body, headers = headers, params = params, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+head(url: text, headers: {text: text} = {}, params: {text: text} = {}, cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("HEAD", url, headers = headers, params = params, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+options(url: text, headers: {text: text} = {}, params: {text: text} = {}, cookies: {text: text} = {}, timeout: float = 30.0, auth: text = "", follow_redirects: bool = true): HttpResponse =
+    request("OPTIONS", url, headers = headers, params = params, cookies = cookies, timeout = timeout, auth = auth, follow_redirects = follow_redirects)
+
+# Downloads a URL directly to a local file
+download(url: text, path: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = 30.0, auth: text = ""): HttpResponse =
+    s := new_session(timeout = timeout)
+    s.download(url, path, headers = headers, params = params, auth = auth)
+
+# Uploads a file via multipart/form-data
+upload(
+    url: text,
+    field: text,
+    filename: text,
+    file_path: text,
+    content_type: text = "application/octet-stream",
+    fields: {text: text} = {},
+    headers: {text: text} = {},
+    params: {text: text} = {},
+    timeout: float = 30.0,
+    auth: text = ""
+): HttpResponse =
+    s := new_session(timeout = timeout)
+    s.upload(url, field, filename, file_path, content_type = content_type, fields = fields, headers = headers, params = params, auth = auth)
+
+# ---------------- Tests (using embedded loopback C server) ----------------
+
+test "url encoding, query building and auth helpers":
+    check(url_encode("hello world!") == "hello%20world%21")
+    check(url_encode("a b", true) == "a+b")
+    check(url_decode("hello%20world%21") == "hello world!")
+    check(url_decode("a+b", true) == "a b")
+    check(build_url("http://example.com/search", {q = "kurz lang"}) == "http://example.com/search?q=kurz+lang")
+    check(build_url("http://example.com/search?a=1", {b = "2"}) == "http://example.com/search?a=1&b=2")
+    check(basic_auth("user", "pass") == "Basic dXNlcjpwYXNz")
+    check(bearer_auth("tok123") == "Bearer tok123")
+
+test "GET, query params, custom headers and JSON detection":
+    port := kurz_req_test_start()
+    check(port > 0)
+    res := get("http://127.0.0.1:{port}/ping", params = {hello = "world"}, headers = {"X-Test" = "42"})
+    check(res.status == 200 and res.ok and res.text == "pong")
+    check(kurz_req_test_last_method() == "GET")
+    check(kurz_req_test_last_path() == "/ping?hello=world")
+    check(kurz_req_test_last_header("x-test") == "42")
+
+    jres := get("http://127.0.0.1:{port}/json")
+    check(jres.status == 200 and jres.is_json())
+    check(jres.text.has("\"kurz\""))
+
+    hres := get("http://127.0.0.1:{port}/headers")
+    check(hres.header("X-Custom-Header") == "KurzRocks")
+    check(hres.header("x-custom-header") == "KurzRocks")
+    check(hres.header("missing", "none") == "none")
+    kurz_req_test_stop()
+
+test "POST, PUT, PATCH, DELETE, HEAD and form/json bodies":
+    port := kurz_req_test_start()
+    p1 := post("http://127.0.0.1:{port}/echo", json_body = "\{\"a\":1}")
+    check(p1.status == 200 and p1.text == "\{\"a\":1}")
+    check(kurz_req_test_last_method() == "POST")
+    check(kurz_req_test_last_header("content-type") == "application/json")
+
+    p2 := post("http://127.0.0.1:{port}/echo", data = {name = "Ana", role = "dev"})
+    check(p2.text == "name=Ana&role=dev")
+    check(kurz_req_test_last_header("content-type") == "application/x-www-form-urlencoded")
+
+    check(put("http://127.0.0.1:{port}/echo", body = "put-body").text == "put-body")
+    check(kurz_req_test_last_method() == "PUT")
+
+    check(patch("http://127.0.0.1:{port}/echo", body = "patch-body").text == "patch-body")
+    check(kurz_req_test_last_method() == "PATCH")
+
+    check(delete("http://127.0.0.1:{port}/echo").status == 200)
+    check(kurz_req_test_last_method() == "DELETE")
+
+    hd := head("http://127.0.0.1:{port}/head")
+    check(hd.status == 200 and hd.text == "" and hd.header("content-length") == "42")
+    kurz_req_test_stop()
+
+test "redirects, 307 method preservation, chunked and status errors":
+    port := kurz_req_test_start()
+    r1 := get("http://127.0.0.1:{port}/redirect/3")
+    check(r1.status == 200 and r1.text == "arrived")
+    check(r1.url.ends_with("/final"))
+
+    r2 := get("http://127.0.0.1:{port}/redirect/2", follow_redirects = false)
+    check(r2.status == 302 and r2.is_redirect())
+    check(r2.header("location") == "/redirect/1")
+
+    r3 := post("http://127.0.0.1:{port}/redirect307", body = "keep-me")
+    check(r3.status == 200 and r3.text == "keep-me")
+    check(kurz_req_test_last_method() == "POST")
+
+    ch := get("http://127.0.0.1:{port}/chunked")
+    check(ch.status == 200 and ch.text == "hello chunked")
+
+    err := get("http://127.0.0.1:{port}/status/404")
+    check(err.status == 404 and not err.ok)
+    msg := ""
+    try: err.raise_for_status()
+    catch problem: msg = problem
+    check(msg.has("404"))
+    kurz_req_test_stop()
+
+test "sessions, cookies, auth, binary downloads and uploads":
+    port := kurz_req_test_start()
+    s := new_session("http://127.0.0.1:{port}")
+    s.set_header("X-App", "KurzApp")
+    s.set_bearer_auth("secret-token")
+
+    a := s.get("/auth")
+    check(a.text == "Bearer secret-token")
+    check(kurz_req_test_last_header("x-app") == "KurzApp")
+
+    c1 := s.get("/cookies/set")
+    check(c1.cookies["session"] == "abc123")
+    check(c1.cookies["theme"] == "dark")
+
+    c2 := s.get("/cookies/get")
+    check(c2.text.has("session=abc123") and c2.text.has("theme=dark"))
+
+    bres := s.get("/binary")
+    raw := bres.bytes()
+    check(raw.length == 256 and raw[0] == 0 and raw[127] == 127 and raw[255] == 255)
+
+    make_folder("cache")
+    dl := s.download("/binary", "cache/dl.bin")
+    check(dl.status == 200)
+    saved := read_bytes("cache/dl.bin")
+    check(saved.length == 256 and saved[42] == 42 and saved[255] == 255)
+
+    write("cache/up.txt", "upload-content-123")
+    up := s.upload("/echo", "doc", "up.txt", "cache/up.txt", content_type = "text/plain", fields = {title = "demo"})
+    check(up.status == 200)
+    check(up.text.has("name=\"title\"") and up.text.has("demo"))
+    check(up.text.has("filename=\"up.txt\"") and up.text.has("upload-content-123"))
+    kurz_req_test_stop()
+
+test "timeouts fail cleanly":
+    port := kurz_req_test_start()
+    msg := ""
+    try: ignored := get("http://127.0.0.1:{port}/slow/600", timeout = 0.15)
+    catch problem: msg = problem
+    check(msg.has("timed out"))
+    kurz_req_test_stop()

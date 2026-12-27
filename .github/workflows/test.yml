@@ -1,0 +1,35 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: kurz-lang/kurz
+          path: kurz
+      - name: Set up Kurz
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: kurz\setup.cmd
+      - name: Set up Kurz
+        shell: bash
+        run: |
+          [ "$RUNNER_OS" = Windows ] || kurz/setup.sh
+          echo "$PWD/kurz" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v5
+        with:
+          path: library
+      - name: Test the library
+        shell: bash
+        working-directory: library
+        run: kurz test requests.kurz
