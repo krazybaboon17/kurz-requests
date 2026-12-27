@@ -14,10 +14,14 @@ use "requests.c":
     kurz_req_url(): text
     kurz_req_headers(): text
     kurz_req_cookies(): text
+    kurz_req_cookies_scoped(): text
     kurz_req_body_text(): text
     kurz_req_body_len(): int
+    kurz_req_body_id(): int
     kurz_req_body_copy(out: [byte], count: int): int
+    kurz_req_body_copy_by_id(id: int, out: [byte], count: int): int
     kurz_req_save_body(path: text): text
+    kurz_req_save_body_by_id(id: int, path: text): text
     kurz_req_elapsed_ms(): float
     kurz_req_url_encode(s: text, plus_space: bool): text
     kurz_req_url_decode(s: text, plus_space: bool): text
@@ -92,10 +96,28 @@ reason_phrase(status: int): text = match status:
     504: "Gateway Timeout"
     else: ""
 
-# Converts header map into CRLF-free newline-separated "Name: Value" lines for C
+# Extracts lowercase host (without scheme, path, query, or port) from a URL
+kr_extract_host(url: text): text =
+    after := if url.has("://"): url.after("://") else: url
+    end := after.length
+    for sep in ["/", "?", "#"]:
+        idx := after.find(sep)
+        if idx >= 0 and idx < end: end = idx
+    authority := after[0..<end]
+    if authority.starts_with("["):
+        close := authority.find("]")
+        if close > 1: return authority[1..<close].lower()
+    colon := authority.find(":")
+    if colon >= 0: authority[0..<colon].lower() else: authority.lower()
+
+# Converts header map into newline-separated "Name: Value" lines for C, rejecting CRLF injection
 kr_format_headers(headers: {text: text}): text =
     lines: [text] = []
     for key, value in headers:
+        if key == "" or key.has(":") or key.has("\r") or key.has("\n") or key.has(" ") or key.has("\t"):
+            fail("invalid HTTP header name: \"{key}\"")
+        if value.has("\r") or value.has("\n"):
+            fail("HTTP header value for \"{key}\" cannot contain CR or LF characters")
         lines.add("{key}: {value}")
     lines.join("\n")
 
@@ -142,7 +164,9 @@ kr_build_response(): HttpResponse =
         kurz_req_url(),
         kurz_req_elapsed_ms(),
         status >= 200 and status < 400,
-        kurz_req_body_len()
+        kurz_req_body_len(),
+        kurz_req_body_id(),
+        kurz_req_cookies_scoped()
     )
 
 # The answer from an HTTP or HTTPS request
@@ -156,6 +180,8 @@ model HttpResponse:
     elapsed_ms: float = 0.0
     ok: bool = false
     body_length: int = 0
+    body_id: int = 0
+    scoped_cookies_raw: text = ""
 
     # Looks up a response header case-insensitively
     header(name: text, fallback = ""): text = headers.get(name.lower(), fallback)
@@ -175,17 +201,23 @@ model HttpResponse:
             label := if reason != "": " {reason}" else: ""
             fail("HTTP {status}{label} for {url}")
 
-    # Returns the raw response body bytes as a list of integers (0..255)
+    # Returns this response's exact raw body bytes (0..255), safe even after later requests
     bytes(): [int] =
-        if body_length <= 0: return []
-        data := [0] * body_length
-        got := kurz_req_body_copy(data, body_length)
-        if got < body_length: data[0..<got] else: data
+        if body_id > 0:
+            if body_length <= 0: return []
+            data := [0] * body_length
+            got := kurz_req_body_copy_by_id(body_id, data, body_length)
+            if got < body_length: data[0..<got] else: data
+        else:
+            text.bytes()
 
-    # Saves the last response body directly to a file (call right after the request)
+    # Saves this response's exact body directly to a file, safe even after later requests
     save(path: text) =
-        problem := kurz_req_save_body(path)
-        if problem != "": fail(problem)
+        if body_id > 0:
+            problem := kurz_req_save_body_by_id(body_id, path)
+            if problem != "": fail(problem)
+        else:
+            write(path, text)
 
 # Combines base URL, headers, cookies, auth, form data and JSON body, then performs a request
 kr_do_request(
@@ -229,7 +261,21 @@ kr_do_request(
     if problem != "": fail("request failed: {problem}")
     kr_build_response()
 
-# A reusable HTTP client that keeps default headers, cookies, auth and a base URL across requests
+# Stores Set-Cookie entries scoped to the host that sent each one
+kr_store_scoped_cookies(jar: {text: {text: text}}, raw: text) =
+    for line in raw.lines():
+        tab := line.find("\t")
+        if tab > 0:
+            host := line[0..<tab].trim().lower()
+            pair := line[(tab + 1)..]
+            eq := pair.find("=")
+            if host != "" and eq > 0:
+                name := pair[0..<eq].trim()
+                val := pair[(eq + 1)..].trim()
+                if name != "":
+                    jar[host][name] = val
+
+# A reusable HTTP client that keeps default headers, host-scoped cookies, auth and a base URL across requests
 model Session:
     base_url: text = ""
     headers: {text: text} = {}
@@ -238,15 +284,39 @@ model Session:
     follow_redirects: bool = true
     max_redirects: int = 10
     auth_header: text = ""
+    cookie_jar: {text: {text: text}} = {}
 
     set_header(name: text, value: text) =
+        if name == "" or name.has(":") or name.has("\r") or name.has("\n") or name.has(" ") or name.has("\t"):
+            fail("invalid HTTP header name: \"{name}\"")
+        if value.has("\r") or value.has("\n"):
+            fail("HTTP header value for \"{name}\" cannot contain CR or LF characters")
         headers[name] = value
 
-    set_cookie(name: text, value: text) =
-        cookies[name] = value
+    # Sets a cookie scoped to domain (defaults to base_url's host if set)
+    set_cookie(name: text, value: text, domain: text = "") =
+        host := if domain != "": domain.lower() elif base_url != "": kr_extract_host(base_url) else: ""
+        if host != "":
+            cookie_jar[host][name] = value
+        else:
+            cookies[name] = value
 
-    clear_cookies() =
-        cookies = {}
+    # Returns the cookies that would be sent to the given host or URL
+    cookies_for(url_or_host: text): {text: text} =
+        host := kr_extract_host(url_or_host)
+        out := cookies.copy()
+        if host in cookie_jar:
+            for k, v in cookie_jar[host]: out[k] = v
+        out
+
+    # Clears cookies for one host, or all cookies if domain is empty
+    clear_cookies(domain: text = "") =
+        if domain != "":
+            host := domain.lower()
+            if host in cookie_jar: cookie_jar.remove(host)
+        else:
+            cookies = {}
+            cookie_jar = {}
 
     set_basic_auth(username: text, password: text) =
         auth_header = basic_auth(username, password)
@@ -286,11 +356,13 @@ model Session:
         mr := if max_redirects >= 0: max_redirects else: self.max_redirects
         use_auth := if auth != "": auth else: auth_header
         fr := self.follow_redirects and follow_redirects
+        full_target := self.resolve(url)
+        send_cookies := self.cookies_for(full_target)
         answer := kr_do_request(
-            method, self.resolve(url), body, self.merge_headers(headers), params,
-            data, json_body, cookies, tmo, use_auth, fr, mr
+            method, full_target, body, self.merge_headers(headers), params,
+            data, json_body, send_cookies, tmo, use_auth, fr, mr
         )
-        for k, v in answer.cookies: cookies[k] = v
+        kr_store_scoped_cookies(cookie_jar, answer.scoped_cookies_raw)
         answer
 
     get(url: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = "", follow_redirects: bool = true): HttpResponse =
@@ -318,8 +390,7 @@ model Session:
     download(url: text, path: text, headers: {text: text} = {}, params: {text: text} = {}, timeout: float = -1, auth: text = ""): HttpResponse =
         answer := self.get(url, headers = headers, params = params, timeout = timeout, auth = auth)
         answer.raise_for_status()
-        problem := kurz_req_save_body(path)
-        if problem != "": fail(problem)
+        answer.save(path)
         answer
 
     # Uploads a file using multipart/form-data along with optional form fields
@@ -347,21 +418,23 @@ model Session:
         use_auth := if auth != "": auth else: auth_header
         if use_auth != "" and not kr_has_header(merged, "authorization"):
             merged["Authorization"] = use_auth
-        if cookies.length > 0 and not kr_has_header(merged, "cookie"):
+        full_target := self.resolve(url)
+        send_cookies := self.cookies_for(full_target)
+        if send_cookies.length > 0 and not kr_has_header(merged, "cookie"):
             pairs: [text] = []
-            for k, v in cookies: pairs.add("{k}={v}")
+            for k, v in send_cookies: pairs.add("{k}={v}")
             merged["Cookie"] = pairs.join("; ")
 
         tmo := if timeout > 0: timeout else: self.timeout
-        problem := kurz_req_multipart_send("POST", build_url(self.resolve(url), params), kr_format_headers(merged), round(tmo * 1000), follow_redirects, max_redirects)
+        problem := kurz_req_multipart_send("POST", build_url(full_target, params), kr_format_headers(merged), round(tmo * 1000), follow_redirects, max_redirects)
         if problem != "": fail("upload failed: {problem}")
         answer := kr_build_response()
-        for k, v in answer.cookies: cookies[k] = v
+        kr_store_scoped_cookies(cookie_jar, answer.scoped_cookies_raw)
         answer
 
 # Creates a new reusable Session
 new_session(base_url: text = "", headers: {text: text} = {}, timeout: float = 30.0): Session =
-    Session(base_url, headers.copy(), {}, timeout, true, DEFAULT_MAX_REDIRECTS, "")
+    Session(base_url, headers.copy(), {}, timeout, true, DEFAULT_MAX_REDIRECTS, "", {})
 
 # Sends an HTTP/HTTPS request with any method
 request(
@@ -543,3 +616,74 @@ test "timeouts fail cleanly":
     catch problem: msg = problem
     check(msg.has("timed out"))
     kurz_req_test_stop()
+
+test "cross-host redirect strips Authorization and Cookie headers":
+    port := kurz_req_test_start()
+    r := get("http://127.0.0.1:{port}/redirect_cross/{port}", auth = "Bearer top-secret", cookies = {sid = "xyz"})
+    check(r.status == 200)
+    check(r.text == "AUTH=|COOKIE=")
+    kurz_req_test_stop()
+
+test "session cookies are scoped to their host":
+    port := kurz_req_test_start()
+    s := new_session()
+    c1 := s.get("http://127.0.0.1:{port}/cookies/set")
+    check(c1.cookies["session"] == "abc123")
+    # Same host receives the cookie
+    same := s.get("http://127.0.0.1:{port}/cookies/get")
+    check(same.text.has("session=abc123"))
+    # Different host (localhost vs 127.0.0.1) MUST NOT receive the cookie
+    other := s.get("http://localhost:{port}/cookies/get")
+    check(not other.text.has("session=abc123"))
+    kurz_req_test_stop()
+
+test "truncated Content-Length and incomplete chunked responses fail":
+    port := kurz_req_test_start()
+    m1 := ""
+    try: ignored := get("http://127.0.0.1:{port}/truncated")
+    catch problem: m1 = problem
+    check(m1.has("incomplete response"))
+
+    m2 := ""
+    try: ignored := get("http://127.0.0.1:{port}/bad_chunked")
+    catch problem: m2 = problem
+    check(m2.has("chunked"))
+    kurz_req_test_stop()
+
+test "response.bytes() and response.save() stay isolated per response":
+    port := kurz_req_test_start()
+    r1 := get("http://127.0.0.1:{port}/binary")
+    r2 := get("http://127.0.0.1:{port}/binary_b")
+    b1 := r1.bytes()
+    b2 := r2.bytes()
+    check(b1.length == 256 and b1[0] == 0 and b1[255] == 255)
+    check(b2.length == 256 and b2[0] == 255 and b2[255] == 0)
+    make_folder("cache")
+    r1.save("cache/r1.bin")
+    r2.save("cache/r2.bin")
+    check(read_bytes("cache/r1.bin")[0] == 0)
+    check(read_bytes("cache/r2.bin")[0] == 255)
+    kurz_req_test_stop()
+
+test "CRLF header injection is rejected":
+    port := kurz_req_test_start()
+    m1 := ""
+    try: ignored := get("http://127.0.0.1:{port}/ping", headers = {"X-Evil" = "ok\r\nX-Injected: yes"})
+    catch problem: m1 = problem
+    check(m1.has("CR or LF"))
+
+    m2 := ""
+    try: ignored := get("http://127.0.0.1:{port}/ping", headers = {"X-Bad\r\nKey" = "val"})
+    catch problem: m2 = problem
+    check(m2.has("invalid HTTP header name"))
+    kurz_req_test_stop()
+
+test "refused connection fails promptly":
+    port := kurz_req_test_start()
+    kurz_req_test_stop()
+    start := seconds()
+    msg := ""
+    try: ignored := get("http://127.0.0.1:{port}/ping", timeout = 5.0)
+    catch problem: msg = problem
+    check(msg != "")
+    check((seconds() - start) < 2.0)

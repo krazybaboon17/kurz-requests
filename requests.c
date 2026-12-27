@@ -109,6 +109,22 @@ static bool kr_has_ci(const char *hay, const char *needle) {
     return false;
 }
 
+static bool kr_has_crlf(const char *s) {
+    if (!s) return false;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\r' || *p == '\n') return true;
+    }
+    return false;
+}
+
+static bool kr_has_ctl_or_space(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F) return true;
+    }
+    return false;
+}
+
 static void kr_trim(char *s) {
     size_t len = strlen(s);
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
@@ -192,14 +208,51 @@ typedef struct {
     char *final_url;
     Buf headers;
     Buf cookies;
+    Buf cookies_scoped;
     Buf body;
+    int64_t body_id;
     double elapsed_ms;
 } ResponseState;
 
+typedef struct BodySlot {
+    int64_t id;
+    uint8_t *data;
+    size_t len;
+    struct BodySlot *next;
+} BodySlot;
+
 static ResponseState g_resp;
+static BodySlot *g_bodies = NULL;
+static int64_t g_next_body_id = 1;
 static char *g_util_buf = NULL;
 static Buf g_multipart;
 static char *g_multipart_boundary = NULL;
+
+static int64_t save_body_snapshot(const uint8_t *data, size_t len) {
+    BodySlot *slot = (BodySlot *)malloc(sizeof(BodySlot));
+    if (!slot) return 0;
+    slot->id = g_next_body_id++;
+    slot->len = len;
+    slot->data = NULL;
+    if (len > 0 && data != NULL) {
+        slot->data = (uint8_t *)malloc(len);
+        if (!slot->data) {
+            free(slot);
+            return 0;
+        }
+        memcpy(slot->data, data, len);
+    }
+    slot->next = g_bodies;
+    g_bodies = slot;
+    return slot->id;
+}
+
+static BodySlot *find_body_slot(int64_t id) {
+    for (BodySlot *s = g_bodies; s != NULL; s = s->next) {
+        if (s->id == id) return s;
+    }
+    return NULL;
+}
 
 static void resp_reset(void) {
     g_resp.status = 0;
@@ -209,7 +262,9 @@ static void resp_reset(void) {
     g_resp.final_url = kr_strdup("");
     buf_reset(&g_resp.headers);
     buf_reset(&g_resp.cookies);
+    buf_reset(&g_resp.cookies_scoped);
     buf_reset(&g_resp.body);
+    g_resp.body_id = 0;
     g_resp.elapsed_ms = 0.0;
 }
 
@@ -227,7 +282,7 @@ static void set_util_str(Buf *b) {
 
 /* ---------------- Cookie parsing from Set-Cookie ---------------- */
 
-static void collect_cookie_line(Buf *cookies, const char *value) {
+static void collect_cookie_line(Buf *cookies, Buf *scoped, const char *host, const char *value) {
     while (*value == ' ' || *value == '\t') value++;
     const char *semi = strchr(value, ';');
     size_t len = semi ? (size_t)(semi - value) : strlen(value);
@@ -236,6 +291,44 @@ static void collect_cookie_line(Buf *cookies, const char *value) {
     if (eq && eq > value) {
         buf_append(cookies, value, len);
         buf_append_char(cookies, '\n');
+        if (scoped && host && *host) {
+            for (const char *p = host; *p; p++) {
+                buf_append_char(scoped, (char)tolower((unsigned char)*p));
+            }
+            buf_append_char(scoped, '\t');
+            buf_append(scoped, value, len);
+            buf_append_char(scoped, '\n');
+        }
+    }
+}
+
+static void strip_sensitive_headers(const char *headers, Buf *out) {
+    buf_reset(out);
+    if (!headers || !*headers) return;
+    const char *p = headers;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        while (llen > 0 && p[llen - 1] == '\r') llen--;
+        if (llen > 0) {
+            const char *colon = (const char *)memchr(p, ':', llen);
+            bool drop = false;
+            if (colon) {
+                size_t klen = (size_t)(colon - p);
+                while (klen > 0 && (p[klen - 1] == ' ' || p[klen - 1] == '\t')) klen--;
+                if ((klen == 13 && kr_strnicmp(p, "Authorization", 13) == 0) ||
+                    (klen == 19 && kr_strnicmp(p, "Proxy-Authorization", 19) == 0) ||
+                    (klen == 6 && kr_strnicmp(p, "Cookie", 6) == 0)) {
+                    drop = true;
+                }
+            }
+            if (!drop) {
+                buf_append(out, p, llen);
+                buf_append_char(out, '\n');
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
     }
 }
 
@@ -347,6 +440,12 @@ static bool parse_url(const char *url, ParsedUrl *out, char *err, size_t err_cap
         out->path[rlen] = '\0';
     }
     return true;
+}
+
+static bool same_origin(const ParsedUrl *a, const ParsedUrl *b) {
+    return strcmp(a->scheme, b->scheme) == 0 &&
+           kr_stricmp(a->host, b->host) == 0 &&
+           a->port_num == b->port_num;
 }
 
 static bool resolve_redirect_url(const ParsedUrl *base, const char *location, char *out, size_t out_cap) {
@@ -531,22 +630,32 @@ static kr_sock_t connect_with_timeout(const char *host, const char *port, int ti
         }
         int werr = WSAGetLastError();
         if (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS) {
-            fd_set wset;
+            fd_set wset, eset;
             FD_ZERO(&wset);
+            FD_ZERO(&eset);
             FD_SET(sock, &wset);
+            FD_SET(sock, &eset);
             struct timeval tv;
             tv.tv_sec = timeout_ms / 1000;
             tv.tv_usec = (timeout_ms % 1000) * 1000;
-            int sel = select(0, NULL, &wset, NULL, &tv);
+            int sel = select(0, NULL, &wset, &eset, &tv);
             if (sel > 0) {
-                int so_err = 0;
-                int so_len = sizeof(so_err);
-                getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len);
-                if (so_err == 0) {
-                    nonblock = 0;
-                    ioctlsocket(sock, FIONBIO, &nonblock);
-                    break;
+                if (!FD_ISSET(sock, &eset) && FD_ISSET(sock, &wset)) {
+                    int so_err = 0;
+                    int so_len = sizeof(so_err);
+                    getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len);
+                    if (so_err == 0) {
+                        nonblock = 0;
+                        ioctlsocket(sock, FIONBIO, &nonblock);
+                        break;
+                    }
                 }
+            } else if (sel == 0) {
+                kr_close_sock(sock);
+                sock = KR_INVALID_SOCK;
+                freeaddrinfo(res);
+                snprintf(err, err_cap, "connection timed out after %d ms", timeout_ms);
+                return KR_INVALID_SOCK;
             }
         }
 #else
@@ -637,12 +746,13 @@ static bool decode_chunked(const uint8_t *in, size_t in_len, Buf *out) {
         if (sscanf(size_str, "%llx", &chunk_size) != 1) return false;
         pos = (size_t)(eol - in) + 2;
         if (chunk_size == 0) return true;
-        if (pos + (size_t)chunk_size > in_len) return false;
+        if (pos + (size_t)chunk_size + 2 > in_len) return false;
         if (!buf_append(out, in + pos, (size_t)chunk_size)) return false;
         pos += (size_t)chunk_size;
-        if (pos + 2 <= in_len && in[pos] == '\r' && in[pos + 1] == '\n') pos += 2;
+        if (in[pos] != '\r' || in[pos + 1] != '\n') return false;
+        pos += 2;
     }
-    return true;
+    return false;
 }
 
 /* ---------------- Pure C HTTP/1.1 request (http://) ---------------- */
@@ -695,7 +805,6 @@ static bool http1_request_once(
         buf_append_str(&req, "Connection: close\r\n");
     }
 
-    /* User-provided headers (skip Connection: keep-alive? respect user headers) */
     if (header_lines && *header_lines) {
         const char *p = header_lines;
         while (*p) {
@@ -703,6 +812,12 @@ static bool http1_request_once(
             size_t llen = nl ? (size_t)(nl - p) : strlen(p);
             while (llen > 0 && p[llen - 1] == '\r') llen--;
             if (llen > 0) {
+                if (memchr(p, '\r', llen) != NULL) {
+                    buf_free(&req);
+                    kr_close_sock(sock);
+                    snprintf(err, err_cap, "header cannot contain CR or LF characters");
+                    return false;
+                }
                 buf_append(&req, p, llen);
                 buf_append_str(&req, "\r\n");
             }
@@ -885,7 +1000,7 @@ static bool http1_request_once(
                     strncpy(location_out, val, location_cap - 1);
                     location_out[location_cap - 1] = '\0';
                 } else if (kr_stricmp(key, "Set-Cookie") == 0) {
-                    collect_cookie_line(&g_resp.cookies, val);
+                    collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, u->host, val);
                 }
             }
         }
@@ -902,17 +1017,24 @@ static bool http1_request_once(
                    g_resp.status == 204 || g_resp.status == 304 ||
                    (g_resp.status >= 100 && g_resp.status < 200);
 
-    if (!no_body && raw_body_len > 0) {
+    if (!no_body) {
         if (is_chunked) {
-            if (!decode_chunked(body_ptr, raw_body_len, &g_resp.body)) {
-                /* Fall back to raw if server omitted final CRLF gracefully */
-                buf_reset(&g_resp.body);
-                buf_append(&g_resp.body, body_ptr, raw_body_len);
+            if (raw_body_len == 0 || !decode_chunked(body_ptr, raw_body_len, &g_resp.body)) {
+                buf_free(&raw);
+                snprintf(err, err_cap, "incomplete or malformed chunked response");
+                return false;
             }
         } else {
-            size_t take = raw_body_len;
-            if (content_length >= 0 && (size_t)content_length < take) take = (size_t)content_length;
-            buf_append(&g_resp.body, body_ptr, take);
+            if (content_length >= 0 && raw_body_len < (size_t)content_length) {
+                buf_free(&raw);
+                snprintf(err, err_cap, "incomplete response: received %zu of %lld bytes", raw_body_len, content_length);
+                return false;
+            }
+            if (raw_body_len > 0) {
+                size_t take = raw_body_len;
+                if (content_length >= 0 && (size_t)content_length < take) take = (size_t)content_length;
+                buf_append(&g_resp.body, body_ptr, take);
+            }
         }
     }
 
@@ -1044,7 +1166,7 @@ static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdat
             buf_append_str(&g_resp.headers, val);
             buf_append_char(&g_resp.headers, '\n');
             if (kr_stricmp(key, "Set-Cookie") == 0) {
-                collect_cookie_line(&g_resp.cookies, val);
+                collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, (const char *)userdata, val);
             }
         }
     }
@@ -1054,6 +1176,7 @@ static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdat
 
 static bool https_via_curl(
     const char *method,
+    const char *host,
     const char *url,
     const char *header_lines,
     const uint8_t *body,
@@ -1080,7 +1203,7 @@ static bool https_via_curl(
     g_curl.easy_setopt(c, KR_CURLOPT_WRITEFUNCTION, curl_write_cb);
     g_curl.easy_setopt(c, KR_CURLOPT_WRITEDATA, &g_resp.body);
     g_curl.easy_setopt(c, KR_CURLOPT_HEADERFUNCTION, curl_header_cb);
-    g_curl.easy_setopt(c, KR_CURLOPT_HEADERDATA, NULL);
+    g_curl.easy_setopt(c, KR_CURLOPT_HEADERDATA, (void *)host);
 
     if (kr_stricmp(method, "HEAD") == 0) {
         g_curl.easy_setopt(c, KR_CURLOPT_NOBODY, 1L);
@@ -1299,7 +1422,7 @@ static bool https_via_winhttp(
                         buf_append_str(&g_resp.headers, v);
                         buf_append_char(&g_resp.headers, '\n');
                         if (kr_stricmp(k, "Set-Cookie") == 0) {
-                            collect_cookie_line(&g_resp.cookies, v);
+                            collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, u->host, v);
                         }
                     }
                 }
@@ -1364,6 +1487,8 @@ const char *kurz_req_send(
 
     if (!method || !*method) return "HTTP method cannot be empty";
     if (!url || !*url) return "URL cannot be empty";
+    if (kr_has_ctl_or_space(method)) return "HTTP method cannot contain spaces or control characters";
+    if (kr_has_crlf(url)) return "URL cannot contain CR or LF characters";
 
     int tmo = timeout_ms > 0 ? (int)timeout_ms : 30000;
     int max_r = max_redirects >= 0 ? (int)max_redirects : 10;
@@ -1379,31 +1504,43 @@ const char *kurz_req_send(
     for (size_t i = 0; i < mlen; i++) cur_method[i] = (char)toupper((unsigned char)method[i]);
     cur_method[mlen] = '\0';
 
+    Buf cur_headers;
+    buf_init(&cur_headers);
+    if (header_lines && *header_lines) {
+        buf_append_str(&cur_headers, header_lines);
+    }
+
     const uint8_t *cur_body = body;
     size_t cur_body_len = (body_len > 0) ? (size_t)body_len : 0;
 
     for (int hop = 0; hop <= max_r; hop++) {
         ParsedUrl u;
         if (!parse_url(cur_url, &u, err, sizeof(err))) {
+            buf_free(&cur_headers);
             return err;
         }
         free(g_resp.final_url);
         g_resp.final_url = kr_strdup(cur_url);
 
+        const char *hdr_arg = cur_headers.data ? (const char *)cur_headers.data : "";
+
         if (strcmp(u.scheme, "https") == 0) {
 #ifdef _WIN32
-            bool ok = https_via_winhttp(cur_method, &u, cur_url, header_lines, cur_body, cur_body_len,
+            bool ok = https_via_winhttp(cur_method, &u, cur_url, hdr_arg, cur_body, cur_body_len,
                                         tmo, follow_redirects, max_r - hop, err, sizeof(err));
 #else
-            bool ok = https_via_curl(cur_method, cur_url, header_lines, cur_body, cur_body_len,
+            bool ok = https_via_curl(cur_method, u.host, cur_url, hdr_arg, cur_body, cur_body_len,
                                      tmo, follow_redirects, max_r - hop, err, sizeof(err));
 #endif
+            buf_free(&cur_headers);
+            if (ok) g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
             g_resp.elapsed_ms = kr_now_ms() - start;
             return ok ? "" : err;
         }
 
         char location[4608];
-        if (!http1_request_once(cur_method, &u, header_lines, cur_body, cur_body_len, tmo, location, sizeof(location), err, sizeof(err))) {
+        if (!http1_request_once(cur_method, &u, hdr_arg, cur_body, cur_body_len, tmo, location, sizeof(location), err, sizeof(err))) {
+            buf_free(&cur_headers);
             g_resp.elapsed_ms = kr_now_ms() - start;
             return err;
         }
@@ -1411,11 +1548,14 @@ const char *kurz_req_send(
         bool is_redir = (g_resp.status == 301 || g_resp.status == 302 || g_resp.status == 303 ||
                          g_resp.status == 307 || g_resp.status == 308);
         if (!follow_redirects || !is_redir || location[0] == '\0') {
+            buf_free(&cur_headers);
+            g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
             g_resp.elapsed_ms = kr_now_ms() - start;
             return "";
         }
 
         if (hop == max_r) {
+            buf_free(&cur_headers);
             g_resp.elapsed_ms = kr_now_ms() - start;
             snprintf(err, sizeof(err), "exceeded maximum redirects (%d)", max_r);
             return err;
@@ -1423,10 +1563,28 @@ const char *kurz_req_send(
 
         char next_url[4608];
         if (!resolve_redirect_url(&u, location, next_url, sizeof(next_url))) {
+            buf_free(&cur_headers);
             g_resp.elapsed_ms = kr_now_ms() - start;
             snprintf(err, sizeof(err), "invalid redirect location: %s", location);
             return err;
         }
+
+        ParsedUrl next_u;
+        if (!parse_url(next_url, &next_u, err, sizeof(err))) {
+            buf_free(&cur_headers);
+            g_resp.elapsed_ms = kr_now_ms() - start;
+            return err;
+        }
+
+        /* Strip credentials and cookies when redirecting to a different origin */
+        if (!same_origin(&u, &next_u)) {
+            Buf stripped;
+            buf_init(&stripped);
+            strip_sensitive_headers(hdr_arg, &stripped);
+            buf_free(&cur_headers);
+            cur_headers = stripped;
+        }
+
         strcpy(cur_url, next_url);
 
         if (g_resp.status == 303 || ((g_resp.status == 301 || g_resp.status == 302) && strcmp(cur_method, "POST") == 0)) {
@@ -1436,6 +1594,8 @@ const char *kurz_req_send(
         }
     }
 
+    buf_free(&cur_headers);
+    g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
     g_resp.elapsed_ms = kr_now_ms() - start;
     return "";
 }
@@ -1445,29 +1605,35 @@ const char *kurz_req_reason(void) { return g_resp.reason ? g_resp.reason : ""; }
 const char *kurz_req_url(void) { return g_resp.final_url ? g_resp.final_url : ""; }
 const char *kurz_req_headers(void) { return g_resp.headers.data ? (const char *)g_resp.headers.data : ""; }
 const char *kurz_req_cookies(void) { return g_resp.cookies.data ? (const char *)g_resp.cookies.data : ""; }
+const char *kurz_req_cookies_scoped(void) { return g_resp.cookies_scoped.data ? (const char *)g_resp.cookies_scoped.data : ""; }
 const char *kurz_req_body_text(void) { return g_resp.body.data ? (const char *)g_resp.body.data : ""; }
 int64_t kurz_req_body_len(void) { return (int64_t)g_resp.body.len; }
+int64_t kurz_req_body_id(void) { return g_resp.body_id; }
 double kurz_req_elapsed_ms(void) { return g_resp.elapsed_ms; }
 
-int64_t kurz_req_body_copy(uint8_t *out, int64_t count) {
-    if (!out || count <= 0 || !g_resp.body.data) return 0;
-    size_t n = g_resp.body.len;
+int64_t kurz_req_body_copy_by_id(int64_t id, uint8_t *out, int64_t count) {
+    if (!out || count <= 0) return 0;
+    BodySlot *slot = find_body_slot(id);
+    if (!slot || !slot->data || slot->len == 0) return 0;
+    size_t n = slot->len;
     if ((size_t)count < n) n = (size_t)count;
-    memcpy(out, g_resp.body.data, n);
+    memcpy(out, slot->data, n);
     return (int64_t)n;
 }
 
-const char *kurz_req_save_body(const char *path) {
+const char *kurz_req_save_body_by_id(int64_t id, const char *path) {
     static char err[512];
     if (!path || !*path) return "file path cannot be empty";
+    BodySlot *slot = find_body_slot(id);
+    if (!slot) return "response body is no longer available";
     FILE *f = fopen(path, "wb");
     if (!f) {
         snprintf(err, sizeof(err), "cannot open file for writing: %s", path);
         return err;
     }
-    if (g_resp.body.len > 0 && g_resp.body.data) {
-        size_t w = fwrite(g_resp.body.data, 1, g_resp.body.len, f);
-        if (w != g_resp.body.len) {
+    if (slot->len > 0 && slot->data) {
+        size_t w = fwrite(slot->data, 1, slot->len, f);
+        if (w != slot->len) {
             fclose(f);
             snprintf(err, sizeof(err), "failed to write full file: %s", path);
             return err;
@@ -1475,6 +1641,14 @@ const char *kurz_req_save_body(const char *path) {
     }
     fclose(f);
     return "";
+}
+
+int64_t kurz_req_body_copy(uint8_t *out, int64_t count) {
+    return kurz_req_body_copy_by_id(g_resp.body_id, out, count);
+}
+
+const char *kurz_req_save_body(const char *path) {
+    return kurz_req_save_body_by_id(g_resp.body_id, path);
 }
 
 /* ---------------- Multipart/form-data builder ---------------- */
@@ -1485,12 +1659,20 @@ void kurz_req_multipart_begin(const char *boundary) {
     g_multipart_boundary = kr_strdup(boundary ? boundary : "----KurzRequestsBoundary");
 }
 
+static void buf_append_safe_quoted(Buf *b, const char *s) {
+    if (!s) return;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '"') buf_append_char(b, '_');
+        else buf_append_char(b, *p);
+    }
+}
+
 void kurz_req_multipart_field(const char *name, const char *value) {
     if (!g_multipart_boundary) kurz_req_multipart_begin("----KurzRequestsBoundary");
     buf_append_str(&g_multipart, "--");
     buf_append_str(&g_multipart, g_multipart_boundary);
     buf_append_str(&g_multipart, "\r\nContent-Disposition: form-data; name=\"");
-    buf_append_str(&g_multipart, name ? name : "");
+    buf_append_safe_quoted(&g_multipart, name ? name : "");
     buf_append_str(&g_multipart, "\"\r\n\r\n");
     buf_append_str(&g_multipart, value ? value : "");
     buf_append_str(&g_multipart, "\r\n");
@@ -1499,6 +1681,7 @@ void kurz_req_multipart_field(const char *name, const char *value) {
 const char *kurz_req_multipart_file(const char *field, const char *filename, const char *content_type, const char *path) {
     static char err[512];
     if (!g_multipart_boundary) kurz_req_multipart_begin("----KurzRequestsBoundary");
+    if (kr_has_crlf(content_type)) return "content_type cannot contain CR or LF characters";
     FILE *f = fopen(path, "rb");
     if (!f) {
         snprintf(err, sizeof(err), "cannot open file for upload: %s", path);
@@ -1507,9 +1690,9 @@ const char *kurz_req_multipart_file(const char *field, const char *filename, con
     buf_append_str(&g_multipart, "--");
     buf_append_str(&g_multipart, g_multipart_boundary);
     buf_append_str(&g_multipart, "\r\nContent-Disposition: form-data; name=\"");
-    buf_append_str(&g_multipart, field ? field : "file");
+    buf_append_safe_quoted(&g_multipart, field ? field : "file");
     buf_append_str(&g_multipart, "\"; filename=\"");
-    buf_append_str(&g_multipart, filename ? filename : "file");
+    buf_append_safe_quoted(&g_multipart, filename ? filename : "file");
     buf_append_str(&g_multipart, "\"\r\nContent-Type: ");
     buf_append_str(&g_multipart, (content_type && *content_type) ? content_type : "application/octet-stream");
     buf_append_str(&g_multipart, "\r\n\r\n");
@@ -1732,6 +1915,47 @@ static void srv_handle_client(kr_sock_t c) {
         uint8_t data[256];
         for (int i = 0; i < 256; i++) data[i] = (uint8_t)i;
         srv_send_raw(c, "200 OK", "Content-Type: application/octet-stream\r\n", data, 256);
+    } else if (strcmp(route, "/binary_b") == 0) {
+        uint8_t data[256];
+        for (int i = 0; i < 256; i++) data[i] = (uint8_t)(255 - i);
+        srv_send_raw(c, "200 OK", "Content-Type: application/octet-stream\r\n", data, 256);
+    } else if (strcmp(route, "/truncated") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/bad_chunked") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n5\r\nhello\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strncmp(route, "/redirect_cross/", 16) == 0) {
+        int port = atoi(route + 16);
+        char loc[256];
+        snprintf(loc, sizeof(loc), "Location: http://localhost:%d/dump_sensitive\r\n", port);
+        srv_send_raw(c, "302 Found", loc, "", 0);
+    } else if (strcmp(route, "/dump_sensitive") == 0) {
+        char auth_v[512] = "";
+        char cookie_v[512] = "";
+        const char *p = g_srv_last_headers;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t l = nl ? (size_t)(nl - p) : strlen(p);
+            if (kr_strnicmp(p, "authorization:", 14) == 0) {
+                size_t cp = l - 14;
+                if (cp >= sizeof(auth_v)) cp = sizeof(auth_v) - 1;
+                memcpy(auth_v, p + 14, cp);
+                auth_v[cp] = '\0';
+                kr_trim(auth_v);
+            } else if (kr_strnicmp(p, "cookie:", 7) == 0) {
+                size_t cp = l - 7;
+                if (cp >= sizeof(cookie_v)) cp = sizeof(cookie_v) - 1;
+                memcpy(cookie_v, p + 7, cp);
+                cookie_v[cp] = '\0';
+                kr_trim(cookie_v);
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        char body[1100];
+        snprintf(body, sizeof(body), "AUTH=%s|COOKIE=%s", auth_v, cookie_v);
+        srv_send_raw(c, "200 OK", "Content-Type: text/plain\r\n", body, strlen(body));
     } else if (strcmp(route, "/headers") == 0) {
         srv_send_raw(c, "200 OK", "Content-Type: text/plain\r\nX-Custom-Header: KurzRocks\r\n", "ok", 2);
     } else if (strcmp(route, "/head") == 0) {
