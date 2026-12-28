@@ -49,6 +49,7 @@ static void kr_sleep_ms(int ms) {
 #endif
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -168,10 +169,17 @@ static void buf_free(Buf *b) {
 }
 
 static bool buf_reserve(Buf *b, size_t extra) {
+    if (extra >= SIZE_MAX - b->len) return false;
     size_t need = b->len + extra + 1;
     if (need <= b->cap) return true;
-    size_t new_cap = b->cap ? b->cap * 2 : 256;
-    while (new_cap < need) new_cap *= 2;
+    size_t new_cap = b->cap ? b->cap : 256;
+    while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2;
+    }
     uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
     if (!p) return false;
     b->data = p;
@@ -210,49 +218,13 @@ typedef struct {
     Buf cookies;
     Buf cookies_scoped;
     Buf body;
-    int64_t body_id;
     double elapsed_ms;
 } ResponseState;
 
-typedef struct BodySlot {
-    int64_t id;
-    uint8_t *data;
-    size_t len;
-    struct BodySlot *next;
-} BodySlot;
-
 static ResponseState g_resp;
-static BodySlot *g_bodies = NULL;
-static int64_t g_next_body_id = 1;
 static char *g_util_buf = NULL;
 static Buf g_multipart;
 static char *g_multipart_boundary = NULL;
-
-static int64_t save_body_snapshot(const uint8_t *data, size_t len) {
-    BodySlot *slot = (BodySlot *)malloc(sizeof(BodySlot));
-    if (!slot) return 0;
-    slot->id = g_next_body_id++;
-    slot->len = len;
-    slot->data = NULL;
-    if (len > 0 && data != NULL) {
-        slot->data = (uint8_t *)malloc(len);
-        if (!slot->data) {
-            free(slot);
-            return 0;
-        }
-        memcpy(slot->data, data, len);
-    }
-    slot->next = g_bodies;
-    g_bodies = slot;
-    return slot->id;
-}
-
-static BodySlot *find_body_slot(int64_t id) {
-    for (BodySlot *s = g_bodies; s != NULL; s = s->next) {
-        if (s->id == id) return s;
-    }
-    return NULL;
-}
 
 static void resp_reset(void) {
     g_resp.status = 0;
@@ -263,8 +235,11 @@ static void resp_reset(void) {
     buf_reset(&g_resp.headers);
     buf_reset(&g_resp.cookies);
     buf_reset(&g_resp.cookies_scoped);
-    buf_reset(&g_resp.body);
-    g_resp.body_id = 0;
+    if (g_resp.body.cap > 1048576) {
+        buf_free(&g_resp.body);
+    } else {
+        buf_reset(&g_resp.body);
+    }
     g_resp.elapsed_ms = 0.0;
 }
 
@@ -302,7 +277,21 @@ static void collect_cookie_line(Buf *cookies, Buf *scoped, const char *host, con
     }
 }
 
-static void strip_sensitive_headers(const char *headers, Buf *out) {
+static bool parse_content_length(const char *val, long long *out) {
+    if (!val) return false;
+    while (*val == ' ' || *val == '\t') val++;
+    if (!isdigit((unsigned char)*val)) return false;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(val, &end, 10);
+    if (errno != 0 || v < 0 || !end) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+static void strip_request_headers(const char *headers, Buf *out, bool strip_creds, bool strip_body_hdrs) {
     buf_reset(out);
     if (!headers || !*headers) return;
     const char *p = headers;
@@ -316,9 +305,16 @@ static void strip_sensitive_headers(const char *headers, Buf *out) {
             if (colon) {
                 size_t klen = (size_t)(colon - p);
                 while (klen > 0 && (p[klen - 1] == ' ' || p[klen - 1] == '\t')) klen--;
-                if ((klen == 13 && kr_strnicmp(p, "Authorization", 13) == 0) ||
-                    (klen == 19 && kr_strnicmp(p, "Proxy-Authorization", 19) == 0) ||
-                    (klen == 6 && kr_strnicmp(p, "Cookie", 6) == 0)) {
+                if (strip_creds &&
+                    ((klen == 13 && kr_strnicmp(p, "Authorization", 13) == 0) ||
+                     (klen == 19 && kr_strnicmp(p, "Proxy-Authorization", 19) == 0) ||
+                     (klen == 6 && kr_strnicmp(p, "Cookie", 6) == 0))) {
+                    drop = true;
+                }
+                if (strip_body_hdrs &&
+                    ((klen == 12 && kr_strnicmp(p, "Content-Type", 12) == 0) ||
+                     (klen == 14 && kr_strnicmp(p, "Content-Length", 14) == 0) ||
+                     (klen == 17 && kr_strnicmp(p, "Transfer-Encoding", 17) == 0))) {
                     drop = true;
                 }
             }
@@ -735,18 +731,41 @@ static bool decode_chunked(const uint8_t *in, size_t in_len, Buf *out) {
             }
         }
         if (!eol) return false;
-        size_t line_len = (size_t)(eol - (in + pos));
-        char size_str[64];
-        size_t copy_len = line_len < sizeof(size_str) - 1 ? line_len : sizeof(size_str) - 1;
-        memcpy(size_str, in + pos, copy_len);
-        size_str[copy_len] = '\0';
-        char *semi = strchr(size_str, ';');
-        if (semi) *semi = '\0';
-        unsigned long long chunk_size = 0;
-        if (sscanf(size_str, "%llx", &chunk_size) != 1) return false;
+        const uint8_t *p = in + pos;
+        while (p < eol && (*p == ' ' || *p == '\t')) p++;
+        uint64_t chunk_size = 0;
+        bool has_digit = false;
+        while (p < eol) {
+            int d = hex_val((char)*p);
+            if (d < 0) break;
+            if (chunk_size > (UINT64_MAX >> 4)) return false;
+            chunk_size = (chunk_size << 4) | (uint64_t)d;
+            has_digit = true;
+            p++;
+        }
+        if (!has_digit) return false;
+        while (p < eol && (*p == ' ' || *p == '\t')) p++;
+        if (p < eol && *p != ';') return false;
+
         pos = (size_t)(eol - in) + 2;
-        if (chunk_size == 0) return true;
-        if (pos + (size_t)chunk_size + 2 > in_len) return false;
+        if (chunk_size == 0) {
+            size_t tpos = pos;
+            while (tpos < in_len) {
+                const uint8_t *teol = NULL;
+                for (size_t i = tpos; i + 1 < in_len; i++) {
+                    if (in[i] == '\r' && in[i + 1] == '\n') {
+                        teol = in + i;
+                        break;
+                    }
+                }
+                if (!teol) return false;
+                if (teol == in + tpos) return true;
+                tpos = (size_t)(teol - in) + 2;
+            }
+            return false;
+        }
+        size_t remaining = in_len - pos;
+        if (remaining < 2 || chunk_size > (uint64_t)(remaining - 2)) return false;
         if (!buf_append(out, in + pos, (size_t)chunk_size)) return false;
         pos += (size_t)chunk_size;
         if (in[pos] != '\r' || in[pos + 1] != '\n') return false;
@@ -995,7 +1014,8 @@ static bool http1_request_once(
                 if (kr_stricmp(key, "Transfer-Encoding") == 0 && kr_has_ci(val, "chunked")) {
                     is_chunked = true;
                 } else if (kr_stricmp(key, "Content-Length") == 0) {
-                    content_length = atoll(val);
+                    long long cl = -1;
+                    if (parse_content_length(val, &cl)) content_length = cl;
                 } else if (kr_stricmp(key, "Location") == 0) {
                     strncpy(location_out, val, location_cap - 1);
                     location_out[location_cap - 1] = '\0';
@@ -1131,9 +1151,18 @@ static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata
     return total;
 }
 
+typedef struct {
+    const char *host;
+    char *location_out;
+    size_t location_cap;
+    long long content_length;
+    bool is_chunked;
+    bool has_content_encoding;
+} CurlCtx;
+
 static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t total = size * nmemb;
-    (void)userdata;
+    CurlCtx *ctx = (CurlCtx *)userdata;
     char *line = (char *)malloc(total + 1);
     if (!line) return 0;
     memcpy(line, ptr, total);
@@ -1144,6 +1173,10 @@ static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdat
         buf_reset(&g_resp.headers);
         free(g_resp.reason);
         g_resp.reason = kr_strdup("");
+        if (ctx->location_out && ctx->location_cap > 0) ctx->location_out[0] = '\0';
+        ctx->content_length = -1;
+        ctx->is_chunked = false;
+        ctx->has_content_encoding = false;
         char *sp = strchr(line, ' ');
         if (sp) {
             char *sp2 = strchr(sp + 1, ' ');
@@ -1165,8 +1198,18 @@ static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdat
             buf_append_str(&g_resp.headers, ": ");
             buf_append_str(&g_resp.headers, val);
             buf_append_char(&g_resp.headers, '\n');
-            if (kr_stricmp(key, "Set-Cookie") == 0) {
-                collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, (const char *)userdata, val);
+            if (kr_stricmp(key, "Transfer-Encoding") == 0 && kr_has_ci(val, "chunked")) {
+                ctx->is_chunked = true;
+            } else if (kr_stricmp(key, "Content-Length") == 0) {
+                long long cl = -1;
+                if (parse_content_length(val, &cl)) ctx->content_length = cl;
+            } else if (kr_stricmp(key, "Content-Encoding") == 0 && *val && kr_stricmp(val, "identity") != 0) {
+                ctx->has_content_encoding = true;
+            } else if (kr_stricmp(key, "Location") == 0 && ctx->location_out && ctx->location_cap > 0) {
+                strncpy(ctx->location_out, val, ctx->location_cap - 1);
+                ctx->location_out[ctx->location_cap - 1] = '\0';
+            } else if (kr_stricmp(key, "Set-Cookie") == 0) {
+                collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, ctx->host, val);
             }
         }
     }
@@ -1174,19 +1217,20 @@ static size_t curl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     return total;
 }
 
-static bool https_via_curl(
+static bool curl_request_once(
     const char *method,
-    const char *host,
+    const ParsedUrl *u,
     const char *url,
     const char *header_lines,
     const uint8_t *body,
     size_t body_len,
     int timeout_ms,
-    bool follow_redirects,
-    int max_redirects,
+    char *location_out,
+    size_t location_cap,
     char *err,
     size_t err_cap
 ) {
+    location_out[0] = '\0';
     if (!load_curl(err, err_cap)) return false;
     CURL *c = g_curl.easy_init();
     if (!c) {
@@ -1194,16 +1238,29 @@ static bool https_via_curl(
         return false;
     }
 
+    /* Clear per-hop headers/body, keep cookies across redirects */
+    buf_reset(&g_resp.headers);
+    buf_reset(&g_resp.body);
+    free(g_resp.reason);
+    g_resp.reason = kr_strdup("");
+
+    CurlCtx ctx;
+    ctx.host = u->host;
+    ctx.location_out = location_out;
+    ctx.location_cap = location_cap;
+    ctx.content_length = -1;
+    ctx.is_chunked = false;
+    ctx.has_content_encoding = false;
+
     g_curl.easy_setopt(c, KR_CURLOPT_URL, url);
     g_curl.easy_setopt(c, KR_CURLOPT_NOSIGNAL, 1L);
     g_curl.easy_setopt(c, KR_CURLOPT_TIMEOUT_MS, (long)(timeout_ms > 0 ? timeout_ms : 30000));
     g_curl.easy_setopt(c, KR_CURLOPT_CONNECTTIMEOUT_MS, (long)(timeout_ms > 0 ? timeout_ms : 30000));
-    g_curl.easy_setopt(c, KR_CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
-    g_curl.easy_setopt(c, KR_CURLOPT_MAXREDIRS, (long)(max_redirects >= 0 ? max_redirects : 10));
+    g_curl.easy_setopt(c, KR_CURLOPT_FOLLOWLOCATION, 0L);
     g_curl.easy_setopt(c, KR_CURLOPT_WRITEFUNCTION, curl_write_cb);
     g_curl.easy_setopt(c, KR_CURLOPT_WRITEDATA, &g_resp.body);
     g_curl.easy_setopt(c, KR_CURLOPT_HEADERFUNCTION, curl_header_cb);
-    g_curl.easy_setopt(c, KR_CURLOPT_HEADERDATA, (void *)host);
+    g_curl.easy_setopt(c, KR_CURLOPT_HEADERDATA, &ctx);
 
     if (kr_stricmp(method, "HEAD") == 0) {
         g_curl.easy_setopt(c, KR_CURLOPT_NOBODY, 1L);
@@ -1256,13 +1313,22 @@ static bool https_via_curl(
 
     char *eff = NULL;
     g_curl.easy_getinfo(c, KR_CURLINFO_EFFECTIVE_URL, &eff);
-    if (eff) {
+    if (eff && *eff) {
         free(g_resp.final_url);
         g_resp.final_url = kr_strdup(eff);
     }
 
     if (slist) g_curl.slist_free_all(slist);
     g_curl.easy_cleanup(c);
+
+    bool no_body = (kr_stricmp(method, "HEAD") == 0) ||
+                   g_resp.status == 204 || g_resp.status == 304 ||
+                   (g_resp.status >= 100 && g_resp.status < 200);
+    if (!no_body && !ctx.is_chunked && !ctx.has_content_encoding &&
+        ctx.content_length >= 0 && g_resp.body.len < (size_t)ctx.content_length) {
+        snprintf(err, err_cap, "incomplete response: received %zu of %lld bytes", g_resp.body.len, ctx.content_length);
+        return false;
+    }
     return true;
 }
 
@@ -1286,7 +1352,7 @@ static char *wide_to_utf8(const wchar_t *w) {
     return s;
 }
 
-static bool https_via_winhttp(
+static bool winhttp_request_once(
     const char *method,
     const ParsedUrl *u,
     const char *url,
@@ -1294,11 +1360,18 @@ static bool https_via_winhttp(
     const uint8_t *body,
     size_t body_len,
     int timeout_ms,
-    bool follow_redirects,
-    int max_redirects,
+    bool secure,
+    char *location_out,
+    size_t location_cap,
     char *err,
     size_t err_cap
 ) {
+    location_out[0] = '\0';
+    if (body_len > (size_t)0xFFFFFFFFUL) {
+        snprintf(err, err_cap, "request body too large for WinHTTP");
+        return false;
+    }
+
     int tmo = timeout_ms > 0 ? timeout_ms : 30000;
     HINTERNET hSession = WinHttpOpen(L"kurz-requests/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -1308,9 +1381,20 @@ static bool https_via_winhttp(
     }
     WinHttpSetTimeouts(hSession, tmo, tmo, tmo, tmo);
 
+    /* Always handle redirects and cookies in our own loop so cross-origin
+       redirects strip Authorization/Cookie and scope Set-Cookie per host. */
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+
     wchar_t *whost = utf8_to_wide(u->host);
     wchar_t *wpath = utf8_to_wide(u->path);
     wchar_t *wmethod = utf8_to_wide(method);
+    if (!whost || !wpath || !wmethod) {
+        free(whost); free(wpath); free(wmethod);
+        WinHttpCloseHandle(hSession);
+        snprintf(err, err_cap, "out of memory preparing WinHTTP request");
+        return false;
+    }
 
     HINTERNET hConn = WinHttpConnect(hSession, whost, (INTERNET_PORT)u->port_num, 0);
     if (!hConn) {
@@ -1321,7 +1405,8 @@ static bool https_via_winhttp(
     }
 
     HINTERNET hReq = WinHttpOpenRequest(hConn, wmethod, wpath, NULL, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                        secure ? WINHTTP_FLAG_SECURE : 0);
     free(whost); free(wpath); free(wmethod);
     if (!hReq) {
         WinHttpCloseHandle(hConn);
@@ -1330,13 +1415,9 @@ static bool https_via_winhttp(
         return false;
     }
 
-    if (!follow_redirects) {
-        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
-    } else if (max_redirects >= 0) {
-        DWORD mr = (DWORD)max_redirects;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, &mr, sizeof(mr));
-    }
+    WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+    DWORD disable_cookies = WINHTTP_DISABLE_COOKIES;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_cookies, sizeof(disable_cookies));
 
     if (header_lines && *header_lines) {
         const char *p = header_lines;
@@ -1375,9 +1456,19 @@ static bool https_via_winhttp(
         WinHttpCloseHandle(hReq);
         WinHttpCloseHandle(hConn);
         WinHttpCloseHandle(hSession);
-        snprintf(err, err_cap, "WinHTTP request failed (%lu)", e);
+        if (e == ERROR_WINHTTP_TIMEOUT) {
+            snprintf(err, err_cap, "request timed out after %d ms", timeout_ms);
+        } else {
+            snprintf(err, err_cap, "WinHTTP request failed (%lu)", e);
+        }
         return false;
     }
+
+    /* Clear per-hop headers/body, keep cookies across redirects */
+    buf_reset(&g_resp.headers);
+    buf_reset(&g_resp.body);
+    free(g_resp.reason);
+    g_resp.reason = kr_strdup("");
 
     DWORD status = 0, status_sz = sizeof(status);
     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -1394,6 +1485,9 @@ static bool https_via_winhttp(
         }
         free(wr);
     }
+
+    bool is_chunked = false;
+    long long content_length = -1;
 
     DWORD hsz = 0;
     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &hsz, WINHTTP_NO_HEADER_INDEX);
@@ -1421,7 +1515,15 @@ static bool https_via_winhttp(
                         buf_append_str(&g_resp.headers, ": ");
                         buf_append_str(&g_resp.headers, v);
                         buf_append_char(&g_resp.headers, '\n');
-                        if (kr_stricmp(k, "Set-Cookie") == 0) {
+                        if (kr_stricmp(k, "Transfer-Encoding") == 0 && kr_has_ci(v, "chunked")) {
+                            is_chunked = true;
+                        } else if (kr_stricmp(k, "Content-Length") == 0) {
+                            long long cl = -1;
+                            if (parse_content_length(v, &cl)) content_length = cl;
+                        } else if (kr_stricmp(k, "Location") == 0 && location_cap > 0) {
+                            strncpy(location_out, v, location_cap - 1);
+                            location_out[location_cap - 1] = '\0';
+                        } else if (kr_stricmp(k, "Set-Cookie") == 0) {
                             collect_cookie_line(&g_resp.cookies, &g_resp.cookies_scoped, u->host, v);
                         }
                     }
@@ -1434,36 +1536,71 @@ static bool https_via_winhttp(
         free(wh);
     }
 
-    /* Effective URL */
     free(g_resp.final_url);
     g_resp.final_url = kr_strdup(url);
-    DWORD usz = 0;
-    WinHttpQueryOption(hReq, WINHTTP_OPTION_URL, NULL, &usz);
-    if (usz > 0) {
-        wchar_t *wu = (wchar_t *)malloc(usz);
-        if (wu && WinHttpQueryOption(hReq, WINHTTP_OPTION_URL, wu, &usz)) {
-            free(g_resp.final_url);
-            g_resp.final_url = wide_to_utf8(wu);
-        }
-        free(wu);
-    }
 
-    for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-        uint8_t *chunk = (uint8_t *)malloc(avail);
-        if (!chunk) break;
-        DWORD got = 0;
-        if (WinHttpReadData(hReq, chunk, avail, &got) && got > 0) {
-            buf_append(&g_resp.body, chunk, got);
+    bool no_body = (kr_stricmp(method, "HEAD") == 0) ||
+                   g_resp.status == 204 || g_resp.status == 304 ||
+                   (g_resp.status >= 100 && g_resp.status < 200);
+    if (!no_body) {
+        for (;;) {
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+                DWORD e = GetLastError();
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                WinHttpCloseHandle(hSession);
+                if (e == ERROR_WINHTTP_TIMEOUT) {
+                    snprintf(err, err_cap, "request timed out after %d ms", timeout_ms);
+                } else {
+                    snprintf(err, err_cap, "WinHTTP query data failed (%lu)", e);
+                }
+                return false;
+            }
+            if (avail == 0) break;
+            uint8_t *chunk = (uint8_t *)malloc(avail);
+            if (!chunk) {
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                WinHttpCloseHandle(hSession);
+                snprintf(err, err_cap, "out of memory reading response");
+                return false;
+            }
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, chunk, avail, &got)) {
+                DWORD e = GetLastError();
+                free(chunk);
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                WinHttpCloseHandle(hSession);
+                if (e == ERROR_WINHTTP_TIMEOUT) {
+                    snprintf(err, err_cap, "request timed out after %d ms", timeout_ms);
+                } else {
+                    snprintf(err, err_cap, "WinHTTP read failed (%lu)", e);
+                }
+                return false;
+            }
+            if (got > 0 && !buf_append(&g_resp.body, chunk, got)) {
+                free(chunk);
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                WinHttpCloseHandle(hSession);
+                snprintf(err, err_cap, "out of memory reading response");
+                return false;
+            }
+            free(chunk);
+            if (got == 0) break;
         }
-        free(chunk);
-        if (got == 0) break;
     }
 
     WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConn);
     WinHttpCloseHandle(hSession);
+
+    if (!no_body && !is_chunked && content_length >= 0 && g_resp.body.len < (size_t)content_length) {
+        snprintf(err, err_cap, "incomplete response: received %zu of %lld bytes", g_resp.body.len, content_length);
+        return false;
+    }
     return true;
 }
 
@@ -1471,7 +1608,7 @@ static bool https_via_winhttp(
 
 /* ---------------- Public Kurz C entry points ---------------- */
 
-const char *kurz_req_send(
+static const char *req_send_loop(
     const char *method,
     const char *url,
     const char *header_lines,
@@ -1479,7 +1616,8 @@ const char *kurz_req_send(
     int64_t body_len,
     int64_t timeout_ms,
     bool follow_redirects,
-    int64_t max_redirects
+    int64_t max_redirects,
+    bool force_platform_http
 ) {
     static char err[512];
     err[0] = '\0';
@@ -1493,6 +1631,7 @@ const char *kurz_req_send(
     int tmo = timeout_ms > 0 ? (int)timeout_ms : 30000;
     int max_r = max_redirects >= 0 ? (int)max_redirects : 10;
     double start = kr_now_ms();
+    double deadline = start + (double)tmo;
 
     char cur_url[4608];
     if (strlen(url) >= sizeof(cur_url)) return "URL too long";
@@ -1514,32 +1653,45 @@ const char *kurz_req_send(
     size_t cur_body_len = (body_len > 0) ? (size_t)body_len : 0;
 
     for (int hop = 0; hop <= max_r; hop++) {
+        double rem = deadline - kr_now_ms();
+        if (rem <= 0) {
+            buf_free(&cur_headers);
+            g_resp.elapsed_ms = kr_now_ms() - start;
+            snprintf(err, sizeof(err), "request timed out after %d ms", tmo);
+            return err;
+        }
+        int rem_ms = (int)rem;
+        if (rem_ms < 1) rem_ms = 1;
+
         ParsedUrl u;
         if (!parse_url(cur_url, &u, err, sizeof(err))) {
             buf_free(&cur_headers);
+            g_resp.elapsed_ms = kr_now_ms() - start;
             return err;
         }
         free(g_resp.final_url);
         g_resp.final_url = kr_strdup(cur_url);
 
         const char *hdr_arg = cur_headers.data ? (const char *)cur_headers.data : "";
+        char location[4608];
+        location[0] = '\0';
 
-        if (strcmp(u.scheme, "https") == 0) {
+        bool ok = false;
+        bool is_https = strcmp(u.scheme, "https") == 0;
+        if (is_https || force_platform_http) {
 #ifdef _WIN32
-            bool ok = https_via_winhttp(cur_method, &u, cur_url, hdr_arg, cur_body, cur_body_len,
-                                        tmo, follow_redirects, max_r - hop, err, sizeof(err));
+            ok = winhttp_request_once(cur_method, &u, cur_url, hdr_arg, cur_body, cur_body_len,
+                                      rem_ms, is_https, location, sizeof(location), err, sizeof(err));
 #else
-            bool ok = https_via_curl(cur_method, u.host, cur_url, hdr_arg, cur_body, cur_body_len,
-                                     tmo, follow_redirects, max_r - hop, err, sizeof(err));
+            ok = curl_request_once(cur_method, &u, cur_url, hdr_arg, cur_body, cur_body_len,
+                                   rem_ms, location, sizeof(location), err, sizeof(err));
 #endif
-            buf_free(&cur_headers);
-            if (ok) g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
-            g_resp.elapsed_ms = kr_now_ms() - start;
-            return ok ? "" : err;
+        } else {
+            ok = http1_request_once(cur_method, &u, hdr_arg, cur_body, cur_body_len,
+                                    rem_ms, location, sizeof(location), err, sizeof(err));
         }
 
-        char location[4608];
-        if (!http1_request_once(cur_method, &u, hdr_arg, cur_body, cur_body_len, tmo, location, sizeof(location), err, sizeof(err))) {
+        if (!ok) {
             buf_free(&cur_headers);
             g_resp.elapsed_ms = kr_now_ms() - start;
             return err;
@@ -1549,7 +1701,6 @@ const char *kurz_req_send(
                          g_resp.status == 307 || g_resp.status == 308);
         if (!follow_redirects || !is_redir || location[0] == '\0') {
             buf_free(&cur_headers);
-            g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
             g_resp.elapsed_ms = kr_now_ms() - start;
             return "";
         }
@@ -1562,7 +1713,7 @@ const char *kurz_req_send(
         }
 
         char next_url[4608];
-        if (!resolve_redirect_url(&u, location, next_url, sizeof(next_url))) {
+        if (!resolve_redirect_url(&u, location, next_url, sizeof(next_url)) || kr_has_crlf(next_url)) {
             buf_free(&cur_headers);
             g_resp.elapsed_ms = kr_now_ms() - start;
             snprintf(err, sizeof(err), "invalid redirect location: %s", location);
@@ -1576,18 +1727,22 @@ const char *kurz_req_send(
             return err;
         }
 
-        /* Strip credentials and cookies when redirecting to a different origin */
-        if (!same_origin(&u, &next_u)) {
+        bool cross_origin = !same_origin(&u, &next_u);
+        bool downgrade_to_get = (g_resp.status == 303 && strcmp(cur_method, "GET") != 0 && strcmp(cur_method, "HEAD") != 0) ||
+                                ((g_resp.status == 301 || g_resp.status == 302) && strcmp(cur_method, "POST") == 0);
+
+        /* Strip credentials/cookies on cross-origin redirects and body headers on POST->GET */
+        if (cross_origin || downgrade_to_get) {
             Buf stripped;
             buf_init(&stripped);
-            strip_sensitive_headers(hdr_arg, &stripped);
+            strip_request_headers(hdr_arg, &stripped, cross_origin, downgrade_to_get);
             buf_free(&cur_headers);
             cur_headers = stripped;
         }
 
         strcpy(cur_url, next_url);
 
-        if (g_resp.status == 303 || ((g_resp.status == 301 || g_resp.status == 302) && strcmp(cur_method, "POST") == 0)) {
+        if (downgrade_to_get) {
             strcpy(cur_method, "GET");
             cur_body = NULL;
             cur_body_len = 0;
@@ -1595,9 +1750,32 @@ const char *kurz_req_send(
     }
 
     buf_free(&cur_headers);
-    g_resp.body_id = save_body_snapshot(g_resp.body.data, g_resp.body.len);
     g_resp.elapsed_ms = kr_now_ms() - start;
     return "";
+}
+
+const char *kurz_req_send(
+    const char *method,
+    const char *url,
+    const char *header_lines,
+    uint8_t *body,
+    int64_t body_len,
+    int64_t timeout_ms,
+    bool follow_redirects,
+    int64_t max_redirects
+) {
+    return req_send_loop(method, url, header_lines, body, body_len, timeout_ms, follow_redirects, max_redirects, false);
+}
+
+const char *kurz_req_test_platform_send(
+    const char *method,
+    const char *url,
+    const char *header_lines,
+    int64_t timeout_ms,
+    bool follow_redirects,
+    int64_t max_redirects
+) {
+    return req_send_loop(method, url, header_lines, NULL, 0, timeout_ms, follow_redirects, max_redirects, true);
 }
 
 int64_t kurz_req_status(void) { return g_resp.status; }
@@ -1608,32 +1786,31 @@ const char *kurz_req_cookies(void) { return g_resp.cookies.data ? (const char *)
 const char *kurz_req_cookies_scoped(void) { return g_resp.cookies_scoped.data ? (const char *)g_resp.cookies_scoped.data : ""; }
 const char *kurz_req_body_text(void) { return g_resp.body.data ? (const char *)g_resp.body.data : ""; }
 int64_t kurz_req_body_len(void) { return (int64_t)g_resp.body.len; }
-int64_t kurz_req_body_id(void) { return g_resp.body_id; }
 double kurz_req_elapsed_ms(void) { return g_resp.elapsed_ms; }
 
-int64_t kurz_req_body_copy_by_id(int64_t id, uint8_t *out, int64_t count) {
-    if (!out || count <= 0) return 0;
-    BodySlot *slot = find_body_slot(id);
-    if (!slot || !slot->data || slot->len == 0) return 0;
-    size_t n = slot->len;
+void kurz_req_release_body(void) {
+    buf_free(&g_resp.body);
+}
+
+int64_t kurz_req_body_copy(uint8_t *out, int64_t count) {
+    if (!out || count <= 0 || !g_resp.body.data || g_resp.body.len == 0) return 0;
+    size_t n = g_resp.body.len;
     if ((size_t)count < n) n = (size_t)count;
-    memcpy(out, slot->data, n);
+    memcpy(out, g_resp.body.data, n);
     return (int64_t)n;
 }
 
-const char *kurz_req_save_body_by_id(int64_t id, const char *path) {
+const char *kurz_req_save_body(const char *path) {
     static char err[512];
     if (!path || !*path) return "file path cannot be empty";
-    BodySlot *slot = find_body_slot(id);
-    if (!slot) return "response body is no longer available";
     FILE *f = fopen(path, "wb");
     if (!f) {
         snprintf(err, sizeof(err), "cannot open file for writing: %s", path);
         return err;
     }
-    if (slot->len > 0 && slot->data) {
-        size_t w = fwrite(slot->data, 1, slot->len, f);
-        if (w != slot->len) {
+    if (g_resp.body.len > 0 && g_resp.body.data) {
+        size_t w = fwrite(g_resp.body.data, 1, g_resp.body.len, f);
+        if (w != g_resp.body.len) {
             fclose(f);
             snprintf(err, sizeof(err), "failed to write full file: %s", path);
             return err;
@@ -1641,14 +1818,6 @@ const char *kurz_req_save_body_by_id(int64_t id, const char *path) {
     }
     fclose(f);
     return "";
-}
-
-int64_t kurz_req_body_copy(uint8_t *out, int64_t count) {
-    return kurz_req_body_copy_by_id(g_resp.body_id, out, count);
-}
-
-const char *kurz_req_save_body(const char *path) {
-    return kurz_req_save_body_by_id(g_resp.body_id, path);
 }
 
 /* ---------------- Multipart/form-data builder ---------------- */
@@ -1925,6 +2094,60 @@ static void srv_handle_client(kr_sock_t c) {
     } else if (strcmp(route, "/bad_chunked") == 0) {
         const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n5\r\nhello\r\n";
         send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/bad_chunked_fe") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nFFFFFFFFFFFFFFFE\r\nhello\r\n0\r\n\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/bad_chunked_ff") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nFFFFFFFFFFFFFFFF\r\nhello\r\n0\r\n\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/bad_chunked_neg") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n-1\r\nhello\r\n0\r\n\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/bad_chunked_noterm") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/chunked_trailer") == 0) {
+        const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        send_all(c, (const uint8_t *)resp, strlen(resp));
+    } else if (strcmp(route, "/large_1m") == 0) {
+        const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+        send_all(c, (const uint8_t *)hdr, strlen(hdr));
+        uint8_t block[65536];
+        memset(block, 'A', sizeof(block));
+        for (int i = 0; i < 16; i++) {
+            if (!send_all(c, block, sizeof(block))) break;
+        }
+    } else if (strncmp(route, "/redirect_cross_cookie/", 23) == 0) {
+        int port = atoi(route + 23);
+        char hdrs_buf[320];
+        snprintf(hdrs_buf, sizeof(hdrs_buf), "Set-Cookie: from_a=val_a; Path=/\r\nLocation: http://localhost:%d/dump_and_set_b\r\n", port);
+        srv_send_raw(c, "302 Found", hdrs_buf, "", 0);
+    } else if (strcmp(route, "/dump_and_set_b") == 0) {
+        char auth_v[512] = "";
+        char cookie_v[512] = "";
+        const char *p = g_srv_last_headers;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t l = nl ? (size_t)(nl - p) : strlen(p);
+            if (kr_strnicmp(p, "authorization:", 14) == 0) {
+                size_t cp = l - 14;
+                if (cp >= sizeof(auth_v)) cp = sizeof(auth_v) - 1;
+                memcpy(auth_v, p + 14, cp);
+                auth_v[cp] = '\0';
+                kr_trim(auth_v);
+            } else if (kr_strnicmp(p, "cookie:", 7) == 0) {
+                size_t cp = l - 7;
+                if (cp >= sizeof(cookie_v)) cp = sizeof(cookie_v) - 1;
+                memcpy(cookie_v, p + 7, cp);
+                cookie_v[cp] = '\0';
+                kr_trim(cookie_v);
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        char body[1100];
+        snprintf(body, sizeof(body), "AUTH=%s|COOKIE=%s", auth_v, cookie_v);
+        srv_send_raw(c, "200 OK", "Content-Type: text/plain\r\nSet-Cookie: from_b=val_b; Path=/\r\n", body, strlen(body));
     } else if (strncmp(route, "/redirect_cross/", 16) == 0) {
         int port = atoi(route + 16);
         char loc[256];

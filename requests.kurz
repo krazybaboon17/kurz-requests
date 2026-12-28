@@ -17,11 +17,9 @@ use "requests.c":
     kurz_req_cookies_scoped(): text
     kurz_req_body_text(): text
     kurz_req_body_len(): int
-    kurz_req_body_id(): int
     kurz_req_body_copy(out: [byte], count: int): int
-    kurz_req_body_copy_by_id(id: int, out: [byte], count: int): int
+    kurz_req_release_body()
     kurz_req_save_body(path: text): text
-    kurz_req_save_body_by_id(id: int, path: text): text
     kurz_req_elapsed_ms(): float
     kurz_req_url_encode(s: text, plus_space: bool): text
     kurz_req_url_decode(s: text, plus_space: bool): text
@@ -31,6 +29,7 @@ use "requests.c":
     kurz_req_multipart_file(field: text, filename: text, content_type: text, path: text): text
     kurz_req_multipart_finish()
     kurz_req_multipart_send(method: text, url: text, header_lines: text, timeout_ms: int, follow_redirects: bool, max_redirects: int): text
+    kurz_req_test_platform_send(method: text, url: text, header_lines: text, timeout_ms: int, follow_redirects: bool, max_redirects: int): text
     kurz_req_test_start(): int
     kurz_req_test_stop()
     kurz_req_test_last_method(): text
@@ -155,17 +154,26 @@ kr_build_response(): HttpResponse =
     status := kurz_req_status()
     reason := kurz_req_reason()
     if reason == "": reason = reason_phrase(status)
+    body_len := kurz_req_body_len()
+    body_txt := kurz_req_body_text()
+    raw: [int] = []
+    if body_len > 0:
+        raw = [0] * body_len
+        got := kurz_req_body_copy(raw, body_len)
+        if got < body_len: raw = raw[0..<got]
+    kurz_req_release_body()
     HttpResponse(
         status,
         reason,
-        kurz_req_body_text(),
+        body_txt,
         kr_parse_headers(kurz_req_headers()),
         kr_parse_cookies(kurz_req_cookies()),
         kurz_req_url(),
         kurz_req_elapsed_ms(),
         status >= 200 and status < 400,
-        kurz_req_body_len(),
-        kurz_req_body_id(),
+        body_len,
+        raw,
+        true,
         kurz_req_cookies_scoped()
     )
 
@@ -180,7 +188,8 @@ model HttpResponse:
     elapsed_ms: float = 0.0
     ok: bool = false
     body_length: int = 0
-    body_id: int = 0
+    raw_bytes: [int] = []
+    has_raw: bool = false
     scoped_cookies_raw: text = ""
 
     # Looks up a response header case-insensitively
@@ -203,21 +212,13 @@ model HttpResponse:
 
     # Returns this response's exact raw body bytes (0..255), safe even after later requests
     bytes(): [int] =
-        if body_id > 0:
-            if body_length <= 0: return []
-            data := [0] * body_length
-            got := kurz_req_body_copy_by_id(body_id, data, body_length)
-            if got < body_length: data[0..<got] else: data
-        else:
-            text.bytes()
+        if has_raw: raw_bytes.copy()
+        else: text.bytes()
 
     # Saves this response's exact body directly to a file, safe even after later requests
     save(path: text) =
-        if body_id > 0:
-            problem := kurz_req_save_body_by_id(body_id, path)
-            if problem != "": fail(problem)
-        else:
-            write(path, text)
+        if has_raw: write_bytes(path, raw_bytes)
+        else: write(path, text)
 
 # Combines base URL, headers, cookies, auth, form data and JSON body, then performs a request
 kr_do_request(
@@ -688,3 +689,44 @@ test "refused connection fails promptly":
     check(msg != "")
     # Windows TCP loopback RST takes ~2s, which is still far shorter than the 8s timeout
     check((seconds() - start) < 4.0)
+
+test "malformed and overflowing chunk sizes fail cleanly":
+    port := kurz_req_test_start()
+    for route in ["/bad_chunked_fe", "/bad_chunked_ff", "/bad_chunked_neg", "/bad_chunked_noterm"]:
+        msg := ""
+        try: ignored := get("http://127.0.0.1:{port}{route}", timeout = 2.0)
+        catch problem: msg = problem
+        check(msg.has("chunked"))
+    ok_res := get("http://127.0.0.1:{port}/chunked_trailer")
+    check(ok_res.status == 200 and ok_res.text == "hello")
+    kurz_req_test_stop()
+
+test "platform HTTPS transport strips cross-origin credentials, scopes cookies, and rejects truncation":
+    port := kurz_req_test_start()
+    err1 := kurz_req_test_platform_send(
+        "GET",
+        "http://127.0.0.1:{port}/redirect_cross_cookie/{port}",
+        "Authorization: Bearer top-secret\nCookie: sid=xyz",
+        5000,
+        true,
+        10
+    )
+    check(err1 == "")
+    check(kurz_req_body_text() == "AUTH=|COOKIE=")
+    scoped := kurz_req_cookies_scoped()
+    check(scoped.has("127.0.0.1\tfrom_a=val_a"))
+    check(scoped.has("localhost\tfrom_b=val_b"))
+    check(not scoped.has("127.0.0.1\tfrom_b=val_b"))
+    kurz_req_release_body()
+
+    err2 := kurz_req_test_platform_send(
+        "GET",
+        "http://127.0.0.1:{port}/truncated",
+        "",
+        5000,
+        true,
+        10
+    )
+    check(err2 != "")
+    kurz_req_release_body()
+    kurz_req_test_stop()
